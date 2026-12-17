@@ -69,14 +69,53 @@ public enum Screen {
         return UInt64(bitPattern: Int64(h.finalize()))
     }
 
-    /// Short text context that is far cheaper than pixels: front app and its window titles.
-    public static func focusSummary() -> String {
+    /// The front app's name and up to three of its window titles.
+    public static func frontApp() -> (name: String, titles: [String]) {
         let app = NSWorkspace.shared.frontmostApplication
         let name = app?.localizedName ?? "unknown"
         let pid = app?.processIdentifier ?? 0
         let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
         let titles = list.filter { ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
             .compactMap { $0[kCGWindowName as String] as? String }.filter { !$0.isEmpty }.prefix(3)
+        return (name, Array(titles))
+    }
+
+    /// Short text context that is far cheaper than pixels: front app and its window titles.
+    public static func focusSummary() -> String {
+        let (name, titles) = frontApp()
         return "front app: \(name)" + (titles.isEmpty ? "" : "; windows: " + titles.joined(separator: " | "))
+    }
+
+    /// A small grayscale picture of the display under the pointer, without the pointer: for telling when it stops changing.
+    public static func thumbnail(width: Int = 320) async throws -> [UInt8] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        var ids = [CGDirectDisplayID](repeating: 0, count: 4), n: UInt32 = 0
+        CGGetDisplaysWithPoint(CGEvent(source: nil)?.location ?? .zero, 4, &ids, &n)
+        let wanted = n > 0 ? ids[0] : CGMainDisplayID()
+        guard let display = content.displays.first(where: { $0.displayID == wanted }) ?? content.displays.first else { return [] }
+        let me = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        let cfg = SCStreamConfiguration()
+        cfg.width = width; cfg.height = max(1, width * display.height / max(1, display.width)); cfg.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, excludingApplications: me, exceptingWindows: []), configuration: cfg)
+        return gray(image)
+    }
+
+    public static func gray(_ image: CGImage) -> [UInt8] {
+        var px = [UInt8](repeating: 0, count: image.width * image.height)
+        px.withUnsafeMutableBytes { buf in
+            guard let ctx = CGContext(data: buf.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width,
+                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        return px
+    }
+
+    /// Share of pixels that visibly changed between two thumbnails (1 when they can't be compared).
+    /// A blinking text cursor is a few pixels; a streaming reply adds whole words.
+    public static func changedShare(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1 }
+        var n = 0
+        for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 24 { n += 1 }
+        return Double(n) / Double(a.count)
     }
 }

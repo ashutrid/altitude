@@ -217,15 +217,19 @@ final class AppModel: ObservableObject {
                         self.log("voice: speech model loaded from \(Whisper.modelURL(use.id).path)")
                     }
                     let l = self.listener ?? Listener(whisper: self.whisper!)
-                    l.onText = { t in Task { @MainActor in
-                        if self.isEcho(t) { self.log("voice: dropped echo of the reply: \(t)"); return }
+                    l.onText = { heard in Task { @MainActor in
+                        let t = self.withoutEcho(heard)
+                        if t != heard { self.log("voice: took the reply's echo out of \"\(heard)\" -> \"\(t)\"") }
+                        if t.isEmpty { return }
                         self.hear(t, final: true)
                         if !self.answerConfirm(t) { self.send(t) }
                     } }
                     // While Altitude waits for your OK, a short "네" or "아니요" answers it from the live transcript,
                     // without waiting for the pause that ends a turn or for the question to finish being read.
-                    l.onPartial = { t in Task { @MainActor in self.hear(t, final: false) } }
-                    l.onVerifiedPartial = { [weak l] t in Task { @MainActor in if self.answerConfirm(t) { l?.discard() } } }
+                    // Stopping the reply is harmless, so any voice over it stops it (your voice mixed with the
+                    // speakers' rarely passes the voice check anyway).
+                    l.onPartial = { t in Task { @MainActor in self.hear(t, final: false); self.bargeIn(t) } }
+                    l.onVerifiedPartial = { [weak l] t in Task { @MainActor in if self.answerConfirm(self.withoutEcho(t)) { l?.discard() } } }
                     l.onLevel = { v in Task { @MainActor in self.speakingLevel = v } }
                     l.onInputError = { msg in Task { @MainActor in
                         self.log("voice: input lost: \(msg)")
@@ -234,6 +238,11 @@ final class AppModel: ObservableObject {
                     } }
                     l.onSpeaking = { s in Task { @MainActor in
                         if s { self.turnStarted = Date() }
+                        // In earphones the reply can't come back through the mic: any voice is you, stop at once.
+                        if s, Date() < self.speaker.lastSaid.until, AudioOutput.isPrivate() {
+                            self.log("voice: you spoke over the reply (earphones), stopping it")
+                            self.speaker.stop()
+                        }
                         withAnimation(Motion.quick) { self.userSpeaking = s }
                     } }
                     // Other voices are dropped silently: only the log records it.
@@ -281,10 +290,21 @@ final class AppModel: ObservableObject {
 
     private var turnStarted = Date.distantPast
 
-    /// The turn began while a reply was still playing (or within half a second) and repeats it: the speakers, not you.
-    func isEcho(_ text: String) -> Bool {
+    /// You started talking while a reply is being read: stop reading at once. Only words that aren't the reply
+    /// itself coming back through the speakers count, and at least a short word ("네", not a stray "아").
+    func bargeIn(_ text: String) {
         let (said, until) = speaker.lastSaid
-        return turnStarted < until + 0.5 && Echo.isEcho(text, of: said)
+        guard Date() < until else { return }
+        let mine = Echo.strip(text, of: said)
+        guard mine.filter({ $0.isLetter }).count >= 2 || ConfirmAnswer.parse(mine) != nil else { return }
+        log("voice: you spoke over the reply, stopping it: \(mine)")
+        speaker.stop()
+    }
+
+    /// A turn that began while a reply was still playing (or within half a second), minus the parts that repeat it.
+    func withoutEcho(_ text: String) -> String {
+        let (said, until) = speaker.lastSaid
+        return turnStarted < until + 0.5 ? Echo.strip(text, of: said) : text
     }
 
     /// Live transcript under the pill: drafts while you talk (shown only, never acted on), then the final words.

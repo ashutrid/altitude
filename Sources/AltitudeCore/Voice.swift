@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import CSherpa
 import CWhisper
 import Foundation
@@ -520,11 +521,38 @@ public final class Speaker: @unchecked Sendable {
     }
 }
 
+// MARK: - Where replies are heard
+
+public enum AudioOutput {
+    /// Replies go to Bluetooth earphones or a headset, so the microphone can't pick them up again.
+    /// Built-in, HDMI, AirPlay and USB outputs may be speakers in the room: those count as not private.
+    public static func isPrivate() -> Bool {
+        var dev = AudioDeviceID(0), size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return false }
+        var transport = UInt32(0); size = UInt32(MemoryLayout<UInt32>.size)
+        addr.mSelector = kAudioDevicePropertyTransportType
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &transport) == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+}
+
 // MARK: - Hearing itself
 
 /// Altitude's own voice coming back through the microphone: a turn heard while a reply was playing that mostly
 /// repeats that reply. Your own words over it (a new request, "네") don't match it and still count.
 public enum Echo {
+    /// What's left of a turn once the parts that repeat the reply are taken out: the turn often starts with the
+    /// reply coming back through the speakers and ends with you talking over it.
+    public static func strip(_ heard: String, of said: String) -> String {
+        var out: [String] = []
+        heard.enumerateSubstrings(in: heard.startIndex..., options: .bySentences) { sub, _, _, _ in
+            guard let t = sub?.trimmingCharacters(in: .whitespaces), !t.isEmpty, !isEcho(t, of: said) else { return }
+            out.append(t)
+        }
+        return out.joined(separator: " ")
+    }
+
     public static func isEcho(_ heard: String, of said: String) -> Bool {
         func grams(_ t: String) -> Set<String> {
             let c = Array(t.lowercased().filter { $0.isLetter || $0.isNumber })

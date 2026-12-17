@@ -257,10 +257,26 @@ check(Whisper.dropEcho("사파리를 열고 팬케이크 레시피를 검색해 
 check(Whisper.dropEcho("메모에서 첫줄을 굵게 만들어줘", of: Whisper.styleKo) == "", "the example is dropped whatever the spacing")
 check(Whisper.dropEcho("메모 열어 줘.", of: Whisper.styleKo) == "메모 열어 줘.", "real speech is kept")
 check(Whisper.dropEcho("In Notes, make the first line bold.", of: Whisper.style) == "", "the English style example is dropped")
+check(Agent.sendKey("클로드에 출시할 내용이 있나요?") == Agent.sendKey("클로드에 출시할 내용이 있나요"), "a resend with different punctuation is the same message")
+check(Agent.isAIChat(app: "Claude", titles: []) && Agent.isAIChat(app: "ChatGPT", titles: []) && Agent.isAIChat(app: "Herdr", titles: []), "the AI apps may settle")
+check(Agent.isAIChat(app: "Google Chrome", titles: ["New chat - Claude"]) && Agent.isAIChat(app: "Safari", titles: ["ChatGPT"]), "their sites in a browser may settle")
+check(!Agent.isAIChat(app: "Notes", titles: ["Claude notes"]) && !Agent.isAIChat(app: "Safari", titles: ["Naver"]), "other apps and sites wait at most 5 s")
+check(Agent.review("{\"actions\":[{\"settle\":60}],\"done\":false}", width: 100, height: 100).problem == nil, "settle is a known action")
+do {
+    let w = 320, h = 200
+    var a = [UInt8](repeating: 200, count: w * h), caret = a, words = a
+    for y in 50..<60 { caret[y * w + 100] = 0 }                                   // a blinking cursor: 10 px
+    for y in 80..<88 { for x in 20..<120 { words[y * w + x] = 0 } }             // a new line of text: 800 px
+    check(Screen.changedShare(a, caret) < 0.0003, "a blinking cursor counts as still")
+    check(Screen.changedShare(a, words) >= 0.0003, "a streaming line of text counts as changing")
+    a[0] = 0; _ = a
+}
 let asked = "메시지를 김대리에게 보낼까요? 내용은 내일 회의 3시입니다."
 check(Echo.isEcho("메시지를 김대리에게 보낼까요", of: asked), "the question heard back through the speakers is an echo")
 check(Echo.isEcho("김 대리에게 보낼까요? 내용은 내일 회의", of: asked), "a part of it, spaced differently, is an echo too")
 check(!Echo.isEcho("네", of: asked), "a short yes over the question is an answer, not an echo")
+check(Echo.strip("메시지를 김대리에게 보낼까요? 아니 사파리 열어 줘.", of: asked) == "아니 사파리 열어 줘.", "your words over the echo are kept, the echo taken out")
+check(Echo.strip("메시지를 김대리에게 보낼까요? 내용은 내일 회의 3시입니다.", of: asked) == "", "a turn that is only the echo is empty")
 check(!Echo.isEcho("아니 사파리 열어 줘", of: asked), "a new request over the reply still counts")
 // AirPods hiss (rms about 0.025) is learned as noise, not heard as speech; a quiet room keeps its floor.
 check(Listener.speechThreshold(noise: 0.025) > 0.05, "steady AirPods hiss is not speech")

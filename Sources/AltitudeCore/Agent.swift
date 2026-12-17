@@ -62,6 +62,7 @@ public final class Agent: @unchecked Sendable {
     private var badReplies = 0               // replies in a row that couldn't be used (empty, cut off, not JSON, invalid actions)
     private var idleSteps = 0                // steps in a row with no action and no answer
     private var lastSay = ""
+    private var sentToAI: Set<String> = []   // texts typed into an AI chat app during this request
     /// Test hook: answers in place of the provider (the agent-loop replay tests in altitude-tests).
     public var scriptedModel: (@Sendable ([ChatMessage]) async throws -> String)?
     private var confirmation: CheckedContinuation<Bool, Never>?
@@ -137,7 +138,7 @@ public final class Agent: @unchecked Sendable {
         defer { emit(.working(false)) }
         var pending = takeInbox()
         var steps = 0, failures = 0
-        goal = []; actedSteps = 0; verifying = false; verified = false
+        goal = []; actedSteps = 0; verifying = false; verified = false; sentToAI = []
         plan = ""; feedback = []; badReplies = 0; idleSteps = 0; lastSay = ""
         while !Task.isCancelled {
             if pending.isEmpty { pending = takeInbox() }
@@ -195,6 +196,7 @@ public final class Agent: @unchecked Sendable {
         {"type":"text"} {"key":"cmd+s"} {"hold":["w",1.5]} (hold keys for games, max 5 s) {"open":"App name or https URL"} {"wait":0.5}
         {"path":[x1,y1,x2,y2,x3,y3,...]} (one mouse-down drag through all points: freehand drawing, curves)
         {"window":["App name",x,y,w,h]} (move/resize that app's front window, in screenshot pixels: halves, quarters, exact splits)
+        {"settle":60} (AI chat apps only: Claude, ChatGPT, Herdr, or claude.ai/chatgpt.com in a browser. After sending them a message, when you must read the answer: waits until the reply stops changing, up to the seconds given, max 90. Elsewhere it is a plain wait of at most 5 s)
         """
         switch settings.drawings {
         case .helpful:
@@ -291,8 +293,23 @@ public final class Agent: @unchecked Sendable {
         if !sayText.isEmpty { say(sayText) }
 
         var failed: [String] = []
+        if !newMessages.isEmpty { sentToAI = [] }   // the user asked again: sending again is theirs to ask
+        var skipReturn = false
         for (i, a) in review.actions.enumerated() {
             try Task.checkCancellation()
+            // AI chat apps clear their message box once a message is sent, which models misread as "not sent":
+            // the same words go out once per request, and the Return after a refused repeat is dropped too.
+            if let t = (a["type"] as? String), Self.isAIChatInFront() {
+                let k = Self.sendKey(t)
+                if sentToAI.contains(k) {
+                    feedback.append("You already sent \"\(t.prefix(60))\" to this app this task, and it went through: an empty message box means it was sent. Do not type or send it again. If I asked for the answer, use {\"settle\":60} and read it; otherwise finish with done=true.")
+                    emit(.action("skipped a repeat send"))
+                    skipReturn = true
+                    continue
+                }
+                sentToAI.insert(k)
+            }
+            if skipReturn, let key = (a["key"] as? String)?.lowercased(), ["return", "enter"].contains(key) { skipReturn = false; continue }
             if let err = try await perform(a, frame: frame) { failed.append("action \(i + 1) \(Self.compactJSON(a, fallback: "")): \(err)") }
         }
         if !failed.isEmpty { emit(.action("failed: " + failed.joined(separator: "; "))); feedback.append("These actions failed: " + failed.joined(separator: "; ") + ". Look at the screenshot and adjust.") }
@@ -357,7 +374,7 @@ public final class Agent: @unchecked Sendable {
         return r
     }
 
-    static let actionNames = ["open", "click", "double", "right", "move", "drag", "scroll", "path", "window", "type", "key", "hold", "wait",
+    static let actionNames = ["open", "click", "double", "right", "move", "drag", "scroll", "path", "window", "type", "key", "hold", "wait", "settle",
                               "label", "arrow", "circle", "checklist", "check", "clear", "style", "confirm", "handoff", "remember"]
     static let aliases = ["press": "key", "keys": "key", "hotkey": "key", "shortcut": "key", "text": "type", "write": "type",
                           "double_click": "double", "doubleclick": "double", "right_click": "right", "rightclick": "right",
@@ -397,6 +414,7 @@ public final class Agent: @unchecked Sendable {
         case "hold": return ((v as? [Any])?.first as? String).flatMap(InputDriver.parseCombo) != nil ? nil : "hold needs [\"key\", seconds]"
         case "open": return ((v as? String) ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? "open needs an app name or URL" : nil
         case "wait": return nums([v]).isEmpty ? "wait needs seconds" : nil
+        case "settle": return nums([v]).isEmpty ? "settle needs seconds" : nil
         case "window": return (v as? [Any])?.first is String && nums(Array((v as? [Any] ?? []).dropFirst())).count >= 4 ? nil : "window needs [\"App\",x,y,w,h]"
         case "label", "checklist": return (v as? [Any]).map { $0.count >= 3 && nums(Array($0.prefix(2))).count == 2 } == true ? nil : "\(name) needs [x,y,...]"
         case "check": return nums([v]).isEmpty ? "check needs an index" : nil
@@ -425,6 +443,35 @@ public final class Agent: @unchecked Sendable {
     func nums(_ v: Any?) -> [Double] { Self.nums(v) }
 
     /// Executes one checked action. Returns what went wrong, or nil if it was played.
+    static func isAIChatInFront() -> Bool { let f = Screen.frontApp(); return isAIChat(app: f.name, titles: f.titles) }
+
+    /// The words of a message, spacing and punctuation aside: what counts as "the same message".
+    public static func sendKey(_ t: String) -> String { t.lowercased().filter { $0.isLetter || $0.isNumber } }
+
+    /// Apps whose answers stream in for a while: Claude, ChatGPT, Herdr, or those sites in a browser.
+    public static func isAIChat(app: String, titles: [String]) -> Bool {
+        let a = app.lowercased()
+        if ["claude", "chatgpt", "herdr"].contains(a) { return true }
+        let browsers = ["safari", "google chrome", "chrome", "arc", "microsoft edge", "firefox", "whale", "naver whale", "brave browser", "orion", "dia"]
+        guard browsers.contains(a) else { return false }
+        return titles.contains { t in let t = t.lowercased(); return t.contains("claude") || t.contains("chatgpt") }
+    }
+
+    /// Waits until the screen has looked the same for 2 s (the reply finished streaming), or `limit` seconds pass.
+    /// Looks once a second at a small thumbnail, so nothing is sent to the model meanwhile.
+    func settle(upTo limit: Double) async {
+        let end = Date() + limit
+        var prev = (try? await Screen.thumbnail()) ?? []
+        var still = 0
+        while Date() < end, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let cur = (try? await Screen.thumbnail()) ?? []
+            still = Screen.changedShare(prev, cur) < 0.0003 ? still + 1 : 0
+            prev = cur
+            if still >= 2 { return }
+        }
+    }
+
     func perform(_ a: [String: Any], frame: Frame) async throws -> String? {
         if await input.yieldToUser(cancelled: { Task.isCancelled }) { status("Resuming", speak: false) }
         try Task.checkCancellation()
@@ -471,6 +518,12 @@ public final class Agent: @unchecked Sendable {
             try await Task.sleep(nanoseconds: 600_000_000)
         }
         else if a["wait"] != nil, let w = nums([a["wait"]!]).first { try await Task.sleep(nanoseconds: UInt64(min(max(w, 0), 5) * 1e9)) }
+        else if a["settle"] != nil, let w = nums([a["settle"]!]).first {
+            let front = Screen.frontApp()
+            guard Self.isAIChat(app: front.name, titles: front.titles) else { try await Task.sleep(nanoseconds: UInt64(min(max(w, 0), 5) * 1e9)); return nil }
+            describe("wait for the reply")
+            await settle(upTo: min(max(w, 2), 90))
+        }
         else if settings.drawings == .off, !Set(a.keys).isDisjoint(with: ["label", "arrow", "circle", "checklist"]) { return nil }   // drawings are turned off
         else if let v = a["label"] as? [Any], v.count >= 3 {
             let n = nums(Array(v.prefix(2))); guard n.count == 2 else { return "bad arguments" }
