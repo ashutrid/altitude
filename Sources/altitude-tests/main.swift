@@ -55,6 +55,23 @@ if CommandLine.arguments.dropFirst().first == "voiceid", let sep = CommandLine.a
     }
     exit(0)
 }
+// `altitude-tests mic <model> <seconds> [lang]`: the real microphone through Listener, as the app hears it.
+if CommandLine.arguments.dropFirst().first == "mic" {
+    let args = Array(CommandLine.arguments.dropFirst(2))
+    let w = try Whisper(model: Whisper.modelURL(args[0])); w.language = args.count > 2 ? args[2] : "ko"
+    let l = Listener(whisper: w)
+    let t0 = Date(); let stamp = { String(format: "%5.1fs ", Date().timeIntervalSince(t0)) }
+    l.onSpeaking = { print(stamp() + "speaking \($0)") }
+    l.onPartial = { print(stamp() + "draft: " + $0) }
+    l.onText = { print(stamp() + "TURN: " + $0) }
+    l.onInputError = { print(stamp() + "INPUT ERROR: " + $0) }
+    print("input:", AVCaptureDevice.default(for: .audio)?.localizedName ?? "none")
+    try l.start(); print(stamp() + "listening")
+    let end = Date() + (Double(args.count > 1 ? args[1] : "") ?? 20)
+    while Date() < end { RunLoop.main.run(until: Date() + 0.2) }
+    l.stop(); w.close(); exit(0)   // ggml's Metal teardown aborts if the context outlives exit()
+}
+
 // `altitude-tests exit-with-whisper <model file> [close]`: exit() while a Whisper is still referenced (the quit crash).
 nonisolated(unsafe) var liveWhisper: Whisper?
 if CommandLine.arguments.dropFirst().first == "exit-with-whisper", CommandLine.arguments.count >= 3 {
@@ -236,6 +253,14 @@ for (t, want) in [("네", true), ("네.", true), ("예, 보내 줘", true), ("�
 for t in ["네 근데 제목은 내일 회의로 바꿔 줘", "메일 보내 줘", "it", "please", "", "Open Safari and search"] {
     check(ConfirmAnswer.parse(t) == nil, "\"\(t)\" is not a plain answer")
 }
+check(Whisper.dropEcho("사파리를 열고 팬케이크 레시피를 검색해 줘. 메모에서 첫 줄을 굵게 만들어 줘.", of: Whisper.styleKo) == "", "the Korean style example heard back from hiss is dropped")
+check(Whisper.dropEcho("메모에서 첫줄을 굵게 만들어줘", of: Whisper.styleKo) == "", "the example is dropped whatever the spacing")
+check(Whisper.dropEcho("메모 열어 줘.", of: Whisper.styleKo) == "메모 열어 줘.", "real speech is kept")
+check(Whisper.dropEcho("In Notes, make the first line bold.", of: Whisper.style) == "", "the English style example is dropped")
+// AirPods hiss (rms about 0.025) is learned as noise, not heard as speech; a quiet room keeps its floor.
+check(Listener.speechThreshold(noise: 0.025) > 0.05, "steady AirPods hiss is not speech")
+check(Listener.speechThreshold(noise: 0) == 0.012, "a silent room keeps the 0.012 floor")
+check(Listener.speechThreshold(noise: min(0.3, Listener.maxNoise)) < 0.15, "talking from the first moment can't raise the bar above speech")
 check(Supertonic.voice(99) == 0 && Supertonic.voice(3) == 3 && Supertonic.voices.count == 10, "unknown Korean voice falls back to the first")
 
 // Word accuracy metric used by the STT benchmark.

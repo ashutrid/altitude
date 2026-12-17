@@ -53,6 +53,9 @@ public final class Whisper: @unchecked Sendable {
         // about 3x faster, but it misses some words, so the final text always uses the full window.
         if draft {
             p.audio_ctx = Int32(min(1500, (samples.count * 50 / 16000 + 256) / 64 * 64))   // +5 s: less margin repeats words
+            // On hissy audio (AirPods) a draft can loop on one phrase for seconds, and the final pass waits behind it.
+            // Speech runs well under 12 tokens a second, so this caps only a loop.
+            p.max_tokens = Int32(samples.count * 12 / 16000 + 16)
         }
         p.print_progress = false; p.print_realtime = false; p.print_special = false; p.print_timestamps = false
         // A punctuated example in the spoken language keeps commas and full stops in the final text; none for other languages.
@@ -66,8 +69,13 @@ public final class Whisper: @unchecked Sendable {
         }
         guard rc == 0 else { return "" }
         var text = ""
-        for i in 0..<whisper_full_n_segments(ctx) { text += String(cString: whisper_full_get_segment_text(ctx, i)) }
-        return draft ? Self.collapseRepeats(Self.clean(text)) : Self.clean(text)
+        for i in 0..<whisper_full_n_segments(ctx) {
+            if whisper_full_get_segment_no_speech_prob(ctx, i) > 0.8 { continue }   // hiss or silence, not words
+            text += String(cString: whisper_full_get_segment_text(ctx, i))
+        }
+        // On hiss with no words Whisper may write out the style example it was shown: that isn't you talking.
+        text = Self.dropEcho(Self.clean(text), of: style)
+        return draft ? Self.collapseRepeats(text) : text
     }
 
     /// Drafts of a growing clip sometimes loop ("No wait. No wait. No wait."): show each sentence once in a row.
@@ -80,13 +88,27 @@ public final class Whisper: @unchecked Sendable {
         return out.isEmpty ? s : out.joined(separator: " ")
     }
 
-    static let style = "Open Safari, then search for pancake recipes. In Notes, make the first line bold."
-    static let styleKo = "사파리를 열고 팬케이크 레시피를 검색해 줘. 메모에서 첫 줄을 굵게 만들어 줘."
+    public static let style = "Open Safari, then search for pancake recipes. In Notes, make the first line bold."
+    public static let styleKo = "사파리를 열고 팬케이크 레시피를 검색해 줘. 메모에서 첫 줄을 굵게 만들어 줘."
+
+    /// Removes sentences that repeat the style example (spacing and punctuation aside).
+    public static func dropEcho(_ s: String, of example: String) -> String {
+        guard !example.isEmpty, !s.isEmpty else { return s }
+        func key(_ t: String) -> String { t.lowercased().filter { $0.isLetter || $0.isNumber } }
+        var shown = Set<String>()
+        example.enumerateSubstrings(in: example.startIndex..., options: .bySentences) { sub, _, _, _ in if let t = sub { shown.insert(key(t)) } }
+        var out: [String] = []
+        s.enumerateSubstrings(in: s.startIndex..., options: .bySentences) { sub, _, _, _ in
+            guard let t = sub?.trimmingCharacters(in: .whitespaces), !t.isEmpty, !shown.contains(key(t)) else { return }
+            out.append(t)
+        }
+        return out.joined(separator: " ")
+    }
 
     public static func clean(_ s: String) -> String {
         var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         // Whisper's non-speech hallucinations on silence/noise.
-        for junk in ["[BLANK_AUDIO]", "(silence)", "[ Silence ]", "[Music]", "(music)", "[MUSIC]", "(wind blowing)"] { t = t.replacingOccurrences(of: junk, with: "") }
+        for junk in ["[BLANK_AUDIO]", "(silence)", "[ Silence ]", "[Music]", "(music)", "[MUSIC]", "(wind blowing)", "시청해 주셔서 감사합니다.", "구독과 좋아요 부탁드립니다."] { t = t.replacingOccurrences(of: junk, with: "") }
         t = t.trimmingCharacters(in: .whitespacesAndNewlines)
         return ["you", "thank you.", "thanks for watching!", "."].contains(t.lowercased()) ? "" : t
     }
@@ -199,7 +221,10 @@ public final class Listener: @unchecked Sendable {
     public var silence = Listener.defaultSilence
     public static let maxTurn = 16000 * 90   // samples: a safety cap, far past any spoken instruction
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    private var inputObserver: NSObjectProtocol?
+    /// The microphone stopped and couldn't be restarted (say, the input device went away).
+    public var onInputError: (@Sendable (String) -> Void)?
     private let whisper: Whisper
     private let queue = DispatchQueue(label: "altitude.stt")
     private let partialQueue = DispatchQueue(label: "altitude.stt.partial", qos: .userInitiated)
@@ -212,8 +237,18 @@ public final class Listener: @unchecked Sendable {
     private var segment: [Float] = []
     private var speaking = false
     private var quietSamples = 0
-    private var noiseFloor: Float = 0.004
+    /// Recent chunk levels (rms, samples), about 3 s: the quietest of them is the background noise. Tracked while you
+    /// talk too, so a steady hiss (AirPods, a fan) that is always above a fixed floor still gets learned as noise.
+    private var levels: [(rms: Float, n: Int)] = []
+    static let noiseWindow = 16000 * 3
+    /// Hiss louder than this is someone talking from the start, not the room (AirPods hiss is about 0.025).
+    public static let maxNoise: Float = 0.04
+    /// The last half second before speech starts: the first syllable is often under the threshold.
+    private var preroll: [Float] = []
     public private(set) var running = false
+
+    /// Level that counts as speech: well above the background noise, and never below a quiet room's floor.
+    public static func speechThreshold(noise: Float) -> Float { max(0.012, noise * 3) }
 
     /// Seconds of quiet that end a turn. Words that trail off ("and", "um", a comma) get an extra second.
     public static func endOfTurn(after draft: String, base: Double) -> Double { unfinished(draft) ? base + 1.0 : base }
@@ -236,8 +271,16 @@ public final class Listener: @unchecked Sendable {
 
     public func start() throws {
         guard !running else { return }
+        try startCapture()
+        running = true
+    }
+
+    /// A fresh engine each time, so it records from the current input device (AirPods connected since the last start).
+    private func startCapture() throws {
         // Without an input device the tap below raises an Objective-C exception, which Swift can't catch.
         guard AVCaptureDevice.default(for: .audio) != nil else { throw ProviderError(message: "no microphone found. Connect one, or click Altitude to type") }
+        engine = AVAudioEngine()
+        queue.async { self.levels = [] }   // a new device has its own background noise
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw ProviderError(message: "the microphone isn't available. Click Altitude to type") }
@@ -245,13 +288,29 @@ public final class Listener: @unchecked Sendable {
         input.installTap(onBus: 0, bufferSize: 1600, format: fmt) { [weak self] buf, _ in self?.ingest(buf) }
         engine.prepare()
         try engine.start()
-        running = true
+        // macOS stops the engine when the input device changes (AirPods connect or disconnect): start again on the new one.
+        if let o = inputObserver { NotificationCenter.default.removeObserver(o) }
+        inputObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.inputChanged() }   // let the new device settle
+        }
+    }
+
+    private func stopCapture() {
+        if let o = inputObserver { NotificationCenter.default.removeObserver(o); inputObserver = nil }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    private func inputChanged() {
+        guard running else { return }
+        stopCapture()
+        queue.async { if self.speaking { self.reset(); self.onSpeaking?(false) } }   // a turn cut by the switch is dropped
+        do { try startCapture() } catch { running = false; onInputError?(error.localizedDescription) }
     }
 
     public func stop() {
         guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        stopCapture()
         running = false
         queue.async { self.reset() }
     }
@@ -299,15 +358,19 @@ public final class Listener: @unchecked Sendable {
     func process(_ samples: [Float]) {
         guard !muted, !samples.isEmpty else { return }
         let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(samples.count))
-        onLevel?(min(1, rms * 12))
-        let threshold = max(0.012, noiseFloor * 3.5)
+        levels.append((rms, samples.count))
+        var heard = levels.reduce(0) { $0 + $1.n }
+        while heard - levels[0].n >= Self.noiseWindow { heard -= levels.removeFirst().n }
+        let noise = min(levels.map(\.rms).min() ?? 0, Self.maxNoise)
+        onLevel?(min(1, max(0, rms - noise) * 12))   // the meter shows your voice above the hiss
+        let threshold = Self.speechThreshold(noise: noise)
         if rms > threshold {
-            if !speaking { speaking = true; onSpeaking?(true) }
+            if !speaking { speaking = true; segment = preroll; preroll = []; onSpeaking?(true) }
             quietSamples = 0
-        } else {
-            noiseFloor = noiseFloor * 0.97 + rms * 0.03
-            if speaking { quietSamples += samples.count }
+        } else if speaking {
+            quietSamples += samples.count
         }
+        if !speaking { preroll = Array((preroll + samples).suffix(8000)) }
         if speaking {
             segment += samples
             if Double(quietSamples) / 16000 >= Self.endOfTurn(after: lastDraft, base: silence) || segment.count > Self.maxTurn { endTurn() }

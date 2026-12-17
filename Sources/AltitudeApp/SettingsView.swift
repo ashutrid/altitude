@@ -1,4 +1,5 @@
 import AltitudeCore
+import AVFoundation
 import Carbon.HIToolbox
 import SwiftUI
 
@@ -213,6 +214,7 @@ struct VoiceSettings: View {
 struct VoiceIDSection: View {
     @EnvironmentObject var model: AppModel
     @State private var enrolling = false
+    @State private var adding = false   // enroll another microphone (AirPods) on top of the voice you have
     @State private var testing = false
     @State private var testResult = ""
 
@@ -226,6 +228,8 @@ struct VoiceIDSection: View {
                 Toggle("Only respond to my voice", isOn: $model.settings.voiceLock).disabled(model.voiceProfile == nil)
                 if let p = model.voiceProfile {
                     LabeledContent("My voice", value: "Registered (\(p.samples.count) clips)")
+                    Text("Your voice sounds different through each microphone. Using AirPods or another mic? Add it: \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "this microphone") is in use now.")
+                        .font(.caption).foregroundStyle(.secondary)
                     VStack(alignment: .leading) {
                         Slider(value: $model.settings.voiceLockThreshold, in: 0.3...0.75) { Text("Strictness") }
                         Text(String(format: "%.2f. Raise it if other voices get through; lower it if yours is ignored.", model.settings.voiceLockThreshold))
@@ -233,12 +237,13 @@ struct VoiceIDSection: View {
                     }
                     HStack {
                         Button(testing ? "Speak now…" : "Test (3 s)") { test() }.disabled(testing)
-                        Button("Register again") { enrolling = true }
+                        Button("Add this microphone") { adding = true; enrolling = true }
+                        Button("Register again") { adding = false; enrolling = true }
                         Button("Delete", role: .destructive) { model.deleteVoiceProfile(); testResult = "" }
                     }
                     if !testResult.isEmpty { Text(testResult).font(.caption).foregroundStyle(.secondary) }
                 } else {
-                    Button("Register my voice") { enrolling = true }
+                    Button("Register my voice") { adding = false; enrolling = true }
                 }
             }
         } header: {
@@ -247,7 +252,7 @@ struct VoiceIDSection: View {
             Text("Other people and the TV are ignored. Only a voice fingerprint is saved, never a recording. A filter, not a security lock: a recording of you can still get through.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .sheet(isPresented: $enrolling) { EnrollVoiceView(done: { enrolling = false }) }
+        .sheet(isPresented: $enrolling) { EnrollVoiceView(adding: adding, done: { enrolling = false }) }
     }
 
     private func test() {
@@ -269,6 +274,7 @@ struct VoiceIDSection: View {
 /// Reads a few sentences aloud, 5 s each, to make the voice fingerprint.
 struct EnrollVoiceView: View {
     @EnvironmentObject var model: AppModel
+    var adding = false   // keep the clips already enrolled and add these
     let done: () -> Void
     @State private var clips: [[Float]] = []
     @State private var recording = false
@@ -284,7 +290,7 @@ struct EnrollVoiceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Register my voice").font(.headline)
+            Text(adding ? "Add \(AVCaptureDevice.default(for: .audio)?.localizedName ?? "this microphone")" : "Register my voice").font(.headline)
             Text("Read each sentence in your normal voice, at your usual distance from the Mac (\(min(clips.count + 1, lines.count)) of \(lines.count)).")
                 .font(.callout).foregroundStyle(.secondary)
             if clips.count < lines.count {
@@ -310,7 +316,7 @@ struct EnrollVoiceView: View {
                     recording = false; level = 0
                     do {
                         clips.append(try model.fingerprint(clip))   // a clip with too little speech is read again
-                        if clips.count == lines.count { try model.enroll(clips) }
+                        if clips.count == lines.count { try model.enroll((adding ? model.voiceProfile?.samples ?? [] : []) + clips) }
                     } catch let e { error = e.localizedDescription }
                 }
             }

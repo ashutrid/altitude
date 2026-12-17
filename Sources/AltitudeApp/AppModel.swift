@@ -226,6 +226,11 @@ final class AppModel: ObservableObject {
                     l.onPartial = { t in Task { @MainActor in self.hear(t, final: false) } }
                     l.onVerifiedPartial = { [weak l] t in Task { @MainActor in if self.answerConfirm(t) { l?.discard() } } }
                     l.onLevel = { v in Task { @MainActor in self.speakingLevel = v } }
+                    l.onInputError = { msg in Task { @MainActor in
+                        self.log("voice: input lost: \(msg)")
+                        self.show(reply: self.settings.sttLanguage == "ko" ? "마이크가 끊겼어요. 다시 말하려면 Altitude를 다시 열어 주세요." : "The microphone stopped. Open Altitude again to talk.")
+                        self.stopListening()
+                    } }
                     l.onSpeaking = { s in Task { @MainActor in withAnimation(Motion.quick) { self.userSpeaking = s } } }
                     // Other voices are dropped silently: only the log records it.
                     l.onRejected = { s in Task { @MainActor in self.log(String(format: "voice id: rejected (score %.2f)", s)) } }
