@@ -426,19 +426,25 @@ public final class Speaker: @unchecked Sendable {
     private var format: AVAudioFormat?
     private var lastUse = Date()
     private var epoch = 0   // bumped by stop() and by each new line, so sentences of an older line are dropped
+    private var said = ""
+    private var audibleUntil = Date.distantPast
 
     public init() {}
+
+    /// What was read out last, and until when it could still be heard. The microphone picks up the speakers, so a
+    /// turn that overlaps this and sounds like it is Altitude hearing itself, not you.
+    public var lastSaid: (text: String, until: Date) { lock.withLock { (said, audibleUntil) } }
 
     public func say(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard enabled, !t.isEmpty else { return }
         guard Supertonic.installed else { return }   // not downloaded yet: replies are only shown
-        let start: Bool = lock.withLock { pending = (t, Date()); epoch += 1; if busy { return false }; busy = true; return true }
+        let start: Bool = lock.withLock { pending = (t, Date()); epoch += 1; said = t; if busy { return false }; busy = true; return true }
         if start { queue.async { self.drain() } }
     }
 
     public func stop() {
-        lock.withLock { pending = nil; epoch += 1 }
+        lock.withLock { pending = nil; epoch += 1; audibleUntil = min(audibleUntil, Date()) }
         player.stop()
     }
 
@@ -507,8 +513,26 @@ public final class Speaker: @unchecked Sendable {
         samples.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
         if !engine.isRunning { try? engine.start() }
         if replace { player.stop() }  // a new line cuts off the old one; its later sentences queue up behind it
+        let seconds = Double(samples.count) / Double(rate)
+        lock.withLock { audibleUntil = (replace ? Date() : max(audibleUntil, Date())) + seconds }
         player.scheduleBuffer(buf)
         player.play()
+    }
+}
+
+// MARK: - Hearing itself
+
+/// Altitude's own voice coming back through the microphone: a turn heard while a reply was playing that mostly
+/// repeats that reply. Your own words over it (a new request, "네") don't match it and still count.
+public enum Echo {
+    public static func isEcho(_ heard: String, of said: String) -> Bool {
+        func grams(_ t: String) -> Set<String> {
+            let c = Array(t.lowercased().filter { $0.isLetter || $0.isNumber })
+            return c.count < 2 ? Set(c.map(String.init)) : Set((0..<(c.count - 1)).map { String(c[$0...$0 + 1]) })
+        }
+        let h = grams(heard), s = grams(said)
+        guard h.count >= 3, !s.isEmpty else { return false }   // "네", "응": too short to be an echo; they may be answers
+        return Double(h.intersection(s).count) / Double(h.count) >= 0.5
     }
 }
 

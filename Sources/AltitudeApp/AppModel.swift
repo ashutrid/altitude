@@ -218,6 +218,7 @@ final class AppModel: ObservableObject {
                     }
                     let l = self.listener ?? Listener(whisper: self.whisper!)
                     l.onText = { t in Task { @MainActor in
+                        if self.isEcho(t) { self.log("voice: dropped echo of the reply: \(t)"); return }
                         self.hear(t, final: true)
                         if !self.answerConfirm(t) { self.send(t) }
                     } }
@@ -231,7 +232,10 @@ final class AppModel: ObservableObject {
                         self.show(reply: self.settings.sttLanguage == "ko" ? "마이크가 끊겼어요. 다시 말하려면 Altitude를 다시 열어 주세요." : "The microphone stopped. Open Altitude again to talk.")
                         self.stopListening()
                     } }
-                    l.onSpeaking = { s in Task { @MainActor in withAnimation(Motion.quick) { self.userSpeaking = s } } }
+                    l.onSpeaking = { s in Task { @MainActor in
+                        if s { self.turnStarted = Date() }
+                        withAnimation(Motion.quick) { self.userSpeaking = s }
+                    } }
                     // Other voices are dropped silently: only the log records it.
                     l.onRejected = { s in Task { @MainActor in self.log(String(format: "voice id: rejected (score %.2f)", s)) } }
                     l.setVerifier(self.verifier())
@@ -274,6 +278,14 @@ final class AppModel: ObservableObject {
     /// The send button / Return while you talk: your turn ends now. Esc: what you said this turn is dropped.
     func finishTurn() { log("voice: send pressed"); listener?.finish() }
     func discardTurn() { log("voice: turn discarded"); listener?.discard(); withAnimation(Motion.quick) { heard = "" } }
+
+    private var turnStarted = Date.distantPast
+
+    /// The turn began while a reply was still playing (or within half a second) and repeats it: the speakers, not you.
+    func isEcho(_ text: String) -> Bool {
+        let (said, until) = speaker.lastSaid
+        return turnStarted < until + 0.5 && Echo.isEcho(text, of: said)
+    }
 
     /// Live transcript under the pill: drafts while you talk (shown only, never acted on), then the final words.
     func hear(_ text: String, final: Bool) {

@@ -257,6 +257,11 @@ check(Whisper.dropEcho("사파리를 열고 팬케이크 레시피를 검색해 
 check(Whisper.dropEcho("메모에서 첫줄을 굵게 만들어줘", of: Whisper.styleKo) == "", "the example is dropped whatever the spacing")
 check(Whisper.dropEcho("메모 열어 줘.", of: Whisper.styleKo) == "메모 열어 줘.", "real speech is kept")
 check(Whisper.dropEcho("In Notes, make the first line bold.", of: Whisper.style) == "", "the English style example is dropped")
+let asked = "메시지를 김대리에게 보낼까요? 내용은 내일 회의 3시입니다."
+check(Echo.isEcho("메시지를 김대리에게 보낼까요", of: asked), "the question heard back through the speakers is an echo")
+check(Echo.isEcho("김 대리에게 보낼까요? 내용은 내일 회의", of: asked), "a part of it, spaced differently, is an echo too")
+check(!Echo.isEcho("네", of: asked), "a short yes over the question is an answer, not an echo")
+check(!Echo.isEcho("아니 사파리 열어 줘", of: asked), "a new request over the reply still counts")
 // AirPods hiss (rms about 0.025) is learned as noise, not heard as speech; a quiet room keeps its floor.
 check(Listener.speechThreshold(noise: 0.025) > 0.05, "steady AirPods hiss is not speech")
 check(Listener.speechThreshold(noise: 0) == 0.012, "a silent room keeps the 0.012 floor")
