@@ -10,19 +10,24 @@ if CommandLine.arguments.dropFirst().first == "bench" {
     exit(0)
 }
 
-// `altitude-tests say <out.wav> <voice> <text>`: Kokoro to a WAV file (demo-video voice-overs).
+// `altitude-tests say <out.wav> <voice> <text>`: Kokoro to a WAV file (demo-video voice-overs); Korean text uses Supertonic.
 if CommandLine.arguments.dropFirst().first == "say", CommandLine.arguments.count >= 5 {
     let a = CommandLine.arguments
-    let k = try Kokoro()
-    let samples = k.synthesize(a[4...].joined(separator: " "), voice: Int32(a[3]) ?? 0, speed: 1.0)
-    try writeWAV(samples, rate: k.sampleRate, to: a[2])
+    let text = a[4...].joined(separator: " ")
+    let t0 = Date()
+    let (samples, rate): ([Float], Int)
+    if Speaker.isKorean(text) { let s = try Supertonic(); (samples, rate) = (s.synthesize(text, voice: Int32(a[3]) ?? 0), s.sampleRate) }
+    else { let k = try Kokoro(); (samples, rate) = (k.synthesize(text, voice: Int32(a[3]) ?? 0, speed: 1.0), k.sampleRate) }
+    print(String(format: "%.2f s audio in %.2f s (load + synthesis)", Double(samples.count) / Double(rate), Date().timeIntervalSince(t0)))
+    try writeWAV(samples, rate: rate, to: a[2])
     exit(samples.isEmpty ? 1 : 0)
 }
 
-// `altitude-tests draft <model file> <wav>`: live-transcript drafts of a recording, as they'd appear while you talk.
+// `altitude-tests draft <model file> <wav> [language]`: live-transcript drafts of a recording, as they'd appear while you talk.
 func drafts() throws {
     let a = CommandLine.arguments
     let w = try Whisper(model: Whisper.modelURL(a[2]))
+    if a.count > 4 { w.language = a[4] }
     let f = try AVAudioFile(forReading: URL(fileURLWithPath: a[3]))
     let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length))!
     try f.read(into: buf)
@@ -33,6 +38,30 @@ func drafts() throws {
     }
     let t0 = Date(); let final = w.transcribe(s)
     print(String(format: "final (%.0f ms): ", Date().timeIntervalSince(t0) * 1000) + final)
+}
+// `altitude-tests voiceid <enroll.wav>... -- <test.wav>...`: voice ID scores of each test clip against the enrolled clips.
+if CommandLine.arguments.dropFirst().first == "voiceid", let sep = CommandLine.arguments.firstIndex(of: "--") {
+    func load(_ path: String) throws -> [Float] {
+        let f = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length))!
+        try f.read(into: buf)
+        return Bench.resample(Array(UnsafeBufferPointer(start: buf.floatChannelData![0], count: Int(buf.frameLength))), from: Int(f.processingFormat.sampleRate))
+    }
+    let id = try VoiceID()
+    let profile = VoiceProfile(samples: try CommandLine.arguments[2..<sep].map { try id.embed(VoiceID.voiced(load($0)))! })
+    for path in CommandLine.arguments[(sep + 1)...] {
+        let t0 = Date(); let s = VoiceID.score(try load(path), profile: profile, id: id)
+        print(String(format: "%.3f  %4.0f ms  %@", s, Date().timeIntervalSince(t0) * 1000, (path as NSString).lastPathComponent))
+    }
+    exit(0)
+}
+// `altitude-tests exit-with-whisper <model file> [close]`: exit() while a Whisper is still referenced (the quit crash).
+nonisolated(unsafe) var liveWhisper: Whisper?
+if CommandLine.arguments.dropFirst().first == "exit-with-whisper", CommandLine.arguments.count >= 3 {
+    liveWhisper = try Whisper(model: Whisper.modelURL(CommandLine.arguments[2]))
+    _ = liveWhisper!.transcribe([Float](repeating: 0, count: 16000))
+    if CommandLine.arguments.count > 3 { liveWhisper!.close() }
+    exit(0)
 }
 if CommandLine.arguments.dropFirst().first == "draft", CommandLine.arguments.count >= 4 { try drafts(); exit(0) }   // Whisper is freed before exit
 
@@ -181,6 +210,24 @@ check(WhisperModel.recommended(chip: "Apple M2", ramGB: 8).id.contains("small"),
 check(WhisperModel.recommended(chip: "Apple M1", ramGB: 16).id.contains("small"), "plain M1 gets small")
 check(WhisperModel.recommended(chip: "Intel(R) Core(TM) i5", ramGB: 8).id.contains("base"), "8 GB Intel gets base")
 check(WhisperModel.resolve("ggml-large-v3-q5_0.bin").installed, "a missing choice falls back to an installed model")
+check(WhisperModel.recommended(chip: "Apple M4", ramGB: 24, language: "ko").id == "ggml-large-v3-turbo-q5_0.bin", "Korean on a 16 GB+ M4 gets Turbo")
+check(WhisperModel.recommended(chip: "Apple M2", ramGB: 8, language: "ko").id == "ggml-small-q5_1.bin", "Korean on 8 GB gets multilingual small")
+check(WhisperModel.recommended(chip: "Intel(R) Core(TM) i5", ramGB: 8, language: "ko").multilingual, "Korean on Intel gets a multilingual model")
+check(WhisperModel.all.filter(\.multilingual).allSatisfy { !$0.id.contains(".en") }, "only non-.en models are multilingual")
+check(!WhisperModel.bundled.supports("ko") && WhisperModel.bundled.supports("en"), "base.en hears English only")
+do {
+    let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"sttLanguage":"ko"}"#.utf8))
+    check(s.sttLanguage == "ko" && Settings().sttLanguage == "en", "speech language decodes, defaults to English")
+} catch { check(false, "sttLanguage decode threw \(error)") }
+check(Speaker.isKorean("메모를 열었어요.") && Speaker.isKorean("Safari에서 찾았어요") && !Speaker.isKorean("Opened Notes."), "Hangul lines go to the Korean voice")
+check(abs(VoiceID.cosine(VoiceID.normalized([3, 4]), VoiceID.normalized([6, 8])) - 1) < 1e-5, "same direction scores 1")
+check(VoiceProfile(samples: [[1, 0], [0, 1]]).score([1, 0]) > VoiceProfile(samples: [[1, 0], [0, 1]]).score([-1, 0]), "an enrolled voice outscores its opposite")
+check(VoiceID.voiced([Float](repeating: 0, count: 100)).isEmpty && VoiceID.voiced([]).isEmpty, "tiny or empty clips have no voiced part")
+do {
+    let s = try JSONDecoder().decode(Settings.self, from: Data("{}".utf8))
+    check(!s.voiceLock && s.voiceLockThreshold == 0.6, "voice lock is off by default")
+} catch { check(false, "voiceLock decode threw \(error)") }
+check(Supertonic.voice(99) == 0 && Supertonic.voice(3) == 3 && Supertonic.voices.count == 10, "unknown Korean voice falls back to the first")
 check(Kokoro.voice(999) == Kokoro.englishVoices().first?.id ?? 0, "unknown voice falls back to the first English voice")
 
 // Word accuracy metric used by the STT benchmark.

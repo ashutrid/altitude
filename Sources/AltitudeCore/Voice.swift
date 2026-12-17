@@ -3,11 +3,17 @@ import CSherpa
 import CWhisper
 import Foundation
 
-// MARK: - Speech to text (whisper.cpp, English-only model, in-process, Metal)
+// MARK: - Speech to text (whisper.cpp, English or multilingual model, in-process, Metal)
 
 public final class Whisper: @unchecked Sendable {
-    private let ctx: OpaquePointer
+    private var ctx: OpaquePointer?
     private let lock = NSLock()
+    /// Whisper language code ("en", "ko", ...) or "auto". English-only (.en) models always hear English.
+    public var language: String {
+        get { lock.lock(); defer { lock.unlock() }; return _language }
+        set { lock.lock(); _language = newValue; lock.unlock() }
+    }
+    private var _language = "en"
 
     public init(model: URL, gpu: Bool? = nil) throws {
         let gpu = gpu ?? (ProcessInfo.processInfo.environment["ALTITUDE_STT_GPU"].map { $0 == "1" } ?? WhisperModel.appleSilicon)   // Metal: 3-4x faster than the CPU on every model, same memory
@@ -20,12 +26,20 @@ public final class Whisper: @unchecked Sendable {
         }
         ctx = c
     }
-    deinit { whisper_free(ctx) }
+    deinit { close() }
+
+    /// Frees the model now, even if a listener or a draft still holds this object: ggml's Metal teardown at exit()
+    /// aborts while any Whisper context is alive. Later transcriptions return "".
+    public func close() {
+        lock.lock(); defer { lock.unlock() }
+        if let c = ctx { whisper_free(c); ctx = nil }
+    }
 
     /// 16 kHz mono float samples in, text out. `draft`: faster and a little less exact, for the live transcript only.
     /// The final text always re-reads the whole utterance with beam search; nothing acts on a draft.
     public func transcribe(_ samples: [Float], draft: Bool = false) -> String {
         lock.lock(); defer { lock.unlock() }
+        guard let ctx else { return "" }
         // Drafts look at the last 28 s (one Whisper window); the final pass reads everything, window by window.
         let samples = draft ? Array(samples.suffix(16000 * 28)) : samples
         var p = whisper_full_default_params(draft ? WHISPER_SAMPLING_GREEDY : WHISPER_SAMPLING_BEAM_SEARCH)
@@ -41,10 +55,12 @@ public final class Whisper: @unchecked Sendable {
             p.audio_ctx = Int32(min(1500, (samples.count * 50 / 16000 + 256) / 64 * 64))   // +5 s: less margin repeats words
         }
         p.print_progress = false; p.print_realtime = false; p.print_special = false; p.print_timestamps = false
-        let rc: Int32 = "en".withCString { lang in
-            Self.style.withCString { prompt in
+        // A punctuated example in the spoken language keeps commas and full stops in the final text; none for other languages.
+        let style = _language == "en" ? Self.style : _language == "ko" ? Self.styleKo : ""
+        let rc: Int32 = _language.withCString { lang in
+            style.withCString { prompt in
                 p.language = lang
-                if !draft { p.initial_prompt = prompt }   // a punctuated example keeps commas and full stops in the final text
+                if !draft && !style.isEmpty { p.initial_prompt = prompt }
                 return samples.withUnsafeBufferPointer { whisper_full(ctx, p, $0.baseAddress, Int32($0.count)) }
             }
         }
@@ -65,6 +81,7 @@ public final class Whisper: @unchecked Sendable {
     }
 
     static let style = "Open Safari, then search for pancake recipes. In Notes, make the first line bold."
+    static let styleKo = "사파리를 열고 팬케이크 레시피를 검색해 줘. 메모에서 첫 줄을 굵게 만들어 줘."
 
     public static func clean(_ s: String) -> String {
         var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -88,14 +105,21 @@ public struct WhisperModel: Identifiable, Hashable, Sendable {
     public let name: String
     public let megabytes: Int
     public let note: String
+    public var multilingual = false   // hears Korean and other languages; .en models hear English only
 
     public static let all: [WhisperModel] = [
         .init(id: "ggml-base.en-q5_1.bin", name: "Base (English)", megabytes: 57, note: "Fastest. Built in."),
         .init(id: "ggml-small.en-q5_1.bin", name: "Small (English)", megabytes: 181, note: "Fast and more accurate."),
         .init(id: "ggml-medium.en-q5_0.bin", name: "Medium (English)", megabytes: 514, note: "Accurate, slower on older Macs."),
-        .init(id: "ggml-large-v3-turbo-q5_0.bin", name: "Large v3 Turbo", megabytes: 547, note: "Near-large accuracy, fast on the GPU."),
-        .init(id: "ggml-large-v3-q5_0.bin", name: "Large v3", megabytes: 1031, note: "Most accurate, slowest."),
+        .init(id: "ggml-large-v3-turbo-q5_0.bin", name: "Large v3 Turbo", megabytes: 547, note: "Near-large accuracy, fast on the GPU. Multilingual.", multilingual: true),
+        .init(id: "ggml-large-v3-q5_0.bin", name: "Large v3", megabytes: 1031, note: "Most accurate, slowest. Multilingual.", multilingual: true),
+        .init(id: "ggml-small-q5_1.bin", name: "Small (Multilingual)", megabytes: 190, note: "Korean and 98 other languages. Fast.", multilingual: true),
+        .init(id: "ggml-medium-q5_0.bin", name: "Medium (Multilingual)", megabytes: 539, note: "Korean and other languages. Accurate, slower.", multilingual: true),
     ]
+    public static let languages: [(code: String, name: String)] = [
+        ("en", "English"), ("ko", "한국어 (Korean)"), ("ja", "日本語 (Japanese)"), ("zh", "中文 (Chinese)"), ("auto", "Detect automatically"),
+    ]
+    public func supports(_ language: String) -> Bool { multilingual || language == "en" }
     public static let bundled = all[0]
 
     public var url: URL { URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(id)")! }
@@ -113,16 +137,20 @@ public struct WhisperModel: Identifiable, Hashable, Sendable {
 
     /// Picked from the chip and memory. Measured on an M4 (GPU) for a 3-7 s command: base 0.07 s, small 0.2-0.3 s,
     /// Turbo about 1 s. So Turbo needs 16 GB and a chip newer than the plain M1; everything else gets small (Intel: base).
-    public static func recommended(chip: String = chip, ramGB: Int = ramGB) -> WhisperModel {
+    /// Other languages need a multilingual model: Turbo where it runs well, else multilingual small.
+    public static func recommended(chip: String = chip, ramGB: Int = ramGB, language: String = "en") -> WhisperModel {
+        let turbo = chip.hasPrefix("Apple") && ramGB >= 16 && chip != "Apple M1"
+        guard language == "en" else { return turbo ? all[3] : all[5] }
         guard chip.hasPrefix("Apple") else { return ramGB >= 16 ? all[1] : all[0] }
-        return ramGB >= 16 && chip != "Apple M1" ? all[3] : all[1]
+        return turbo ? all[3] : all[1]
     }
 
     /// "" means "Recommended". Falls back to the best model already on disk while the chosen one downloads.
-    public static func resolve(_ setting: String) -> WhisperModel {
-        let want = all.first { $0.id == setting } ?? recommended()
+    public static func resolve(_ setting: String, language: String = "en") -> WhisperModel {
+        let want = all.first { $0.id == setting } ?? recommended(language: language)
         if want.installed { return want }
-        return all.filter(\.installed).last { $0.megabytes <= want.megabytes } ?? bundled
+        return all.filter { $0.installed && $0.supports(language) }.sorted { $0.megabytes < $1.megabytes }
+            .last { $0.megabytes <= want.megabytes } ?? bundled
     }
 }
 
@@ -161,6 +189,9 @@ public final class Listener: @unchecked Sendable {
     public var onPartial: (@Sendable (String) -> Void)?
     public var onLevel: (@Sendable (Float) -> Void)?
     public var onSpeaking: (@Sendable (Bool) -> Void)?
+    /// A turn that isn't your voice (see VoiceID) is dropped before transcription; called with its score.
+    public var onRejected: (@Sendable (Float) -> Void)?
+    private var verify: (@Sendable ([Float]) -> (ok: Bool, score: Float))?
     public private(set) var muted = false
     public static let defaultSilence = 1.6
     public var silence = Listener.defaultSilence
@@ -226,6 +257,9 @@ public final class Listener: @unchecked Sendable {
     /// Audio from somewhere other than the microphone (16 kHz mono), through the same voice detection and transcription.
     public func feed(_ samples: [Float]) { queue.async { self.process(samples) } }
 
+    /// Only turns this accepts are transcribed; nil accepts every voice.
+    public func setVerifier(_ v: (@Sendable ([Float]) -> (ok: Bool, score: Float))?) { queue.async { self.verify = v } }
+
     public func setMuted(_ m: Bool) { muted = m; if m { queue.async { self.reset() } } }
 
     /// Ends your turn now (the send button or Return) instead of waiting for the pause.
@@ -241,6 +275,7 @@ public final class Listener: @unchecked Sendable {
         reset()
         onSpeaking?(false)
         guard audio.count > 16000 * 3 / 10 else { return }
+        if let verify { let r = verify(audio); if !r.ok { onRejected?(r.score); return } }
         let text = whisper.transcribe(audio)
         if !text.isEmpty { onText?(text) }
     }
@@ -391,6 +426,8 @@ public final class Speaker: @unchecked Sendable {
     public var voice: Int32 = 0
     public var speed: Float = 1.15
     public var enabled = true
+    /// Supertonic voice for lines with Hangul (Kokoro has no Korean).
+    public var koreanVoice: Int32 = 0
     public var onLatency: (@Sendable (Double) -> Void)?
     public var onError: (@Sendable (String) -> Void)?
     private var loadError: String?
@@ -400,6 +437,7 @@ public final class Speaker: @unchecked Sendable {
     private var pending: (String, Date)?
     private var busy = false
     private var kokoro: Kokoro?
+    private var supertonic: Supertonic?
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var format: AVAudioFormat?
@@ -410,7 +448,8 @@ public final class Speaker: @unchecked Sendable {
 
     public func say(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard enabled, !t.isEmpty, Kokoro.installed else { return }   // not downloaded yet: replies are only shown
+        guard enabled, !t.isEmpty else { return }
+        guard Self.isKorean(t) ? Supertonic.installed : Kokoro.installed else { return }   // not downloaded yet: replies are only shown
         let start: Bool = lock.withLock { pending = (t, Date()); epoch += 1; if busy { return false }; busy = true; return true }
         if start { queue.async { self.drain() } }
     }
@@ -420,8 +459,13 @@ public final class Speaker: @unchecked Sendable {
         player.stop()
     }
 
-    /// Releases the TTS model (~150 MB).
-    public func unload() { queue.async { self.kokoro = nil } }
+    /// Hangul anywhere in the line: Kokoro would read it with English rules, so Supertonic reads it instead.
+    public static func isKorean(_ s: String) -> Bool {
+        s.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) || (0x1100...0x11FF).contains($0.value) || (0x3130...0x318F).contains($0.value) }
+    }
+
+    /// Releases the TTS models (~150 MB each).
+    public func unload() { queue.async { self.kokoro = nil; self.supertonic = nil } }
 
     public func warm() { queue.async { _ = self.loadIfNeeded() } }
 
@@ -432,19 +476,39 @@ public final class Speaker: @unchecked Sendable {
         return kokoro
     }
 
+    private func loadKorean() -> Supertonic? {
+        if supertonic == nil {
+            do { supertonic = try Supertonic() } catch { loadError = "\(error)" }
+        }
+        return supertonic
+    }
+
+    /// The engine for one line: (synthesize a sentence, its sample rate).
+    private func synthesizer(for text: String) -> (synth: (String) -> [Float], rate: Int)? {
+        if Self.isKorean(text) {
+            guard let s = loadKorean() else { return nil }
+            // Supertonic's natural pace is a little quicker than Kokoro's at the same setting.
+            let v = Supertonic.voice(koreanVoice), sp = speed * 0.9
+            return ({ s.synthesize($0, voice: v, speed: sp) }, s.sampleRate)
+        }
+        guard let k = loadIfNeeded() else { return nil }
+        let v = Kokoro.voice(voice), sp = speed
+        return ({ k.synthesize($0, voice: v, speed: sp) }, k.sampleRate)
+    }
+
     private func drain() {
         while true {
             guard let (text, asked, line) = lock.withLock({ () -> (String, Date, Int)? in
                 guard let p = pending else { busy = false; return nil }
                 pending = nil; return (p.0, p.1, epoch)
             }) else { return }
-            guard let k = loadIfNeeded() else { lock.withLock { busy = false }; onError?(loadError ?? "speech unavailable"); return }
+            guard let (synth, rate) = synthesizer(for: text) else { lock.withLock { busy = false }; onError?(loadError ?? "speech unavailable"); return }
             // Sentence by sentence: the first one plays while the rest are synthesized.
             for (i, sentence) in Self.sentences(text).enumerated() {
                 guard lock.withLock({ epoch == line }) else { break }
-                let samples = k.synthesize(sentence, voice: Kokoro.voice(voice), speed: speed)
+                let samples = synth(sentence)
                 guard lock.withLock({ epoch == line }) else { break }
-                play(samples, rate: k.sampleRate, replace: i == 0)
+                play(samples, rate: rate, replace: i == 0)
                 if i == 0 { onLatency?(Date().timeIntervalSince(asked)) }
             }
             lastUse = Date()
@@ -461,9 +525,10 @@ public final class Speaker: @unchecked Sendable {
 
     private func play(_ samples: [Float], rate: Int, replace: Bool) {
         guard !samples.isEmpty else { return }
-        if format == nil {
+        // Kokoro is 24 kHz and Supertonic 44.1 kHz: reconnect the player when the rate changes.
+        if format?.sampleRate != Double(rate) {
+            if format == nil { engine.attach(player) } else { player.stop(); engine.stop() }
             format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)
-            engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
         }
         guard let format, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else { return }

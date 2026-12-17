@@ -31,6 +31,8 @@ final class AppModel: ObservableObject {
     @Published var heard = ""                // live transcript of what you're saying
     @Published var downloads: [String: Double] = [:]   // file or "kokoro" -> progress 0...1
     @Published var downloadError = ""
+    @Published var voiceProfile = VoiceProfile.load()
+    private var voiceID: VoiceID?
 
     let speaker = Speaker()
     private(set) var agent: Agent!
@@ -53,8 +55,11 @@ final class AppModel: ObservableObject {
 
     func applySettings() {
         speaker.voice = settings.ttsVoice; speaker.speed = settings.ttsSpeed; speaker.enabled = settings.speakReplies
+        speaker.koreanVoice = settings.koreanVoice
+        listener?.setVerifier(verifier())
         // A different speech model was picked (or finished downloading): load it next time, or now if listening.
-        if whisperID != nil, whisperID != WhisperModel.resolve(settings.sttModel).id {
+        whisper?.language = settings.sttLanguage
+        if whisperID != nil, whisperID != WhisperModel.resolve(settings.sttModel, language: settings.sttLanguage).id {
             let listening = voiceMode
             listener?.stop(); listener = nil; whisper = nil; whisperID = nil
             if listening { startListening() }
@@ -154,6 +159,10 @@ final class AppModel: ObservableObject {
             show(reply: "Getting the voice for spoken replies (130 MB). Replies are shown on screen until it's ready.")
             downloadVoice()
         }
+        if settings.speakReplies && settings.sttLanguage == "ko" && !Supertonic.installed && downloads["supertonic"] == nil {
+            show(reply: "한국어 답변 음성을 받는 중이에요 (\(Supertonic.megabytes) MB). 받는 동안에는 화면에만 보여 드려요.")
+            downloadKoreanVoice()
+        }
         agent.send(t)
     }
 
@@ -188,8 +197,9 @@ final class AppModel: ObservableObject {
                 self.log("voice: permission \(ok)")
                 guard ok || recording != nil else { self.show(reply: "Microphone access is off. Turn it on in System Settings > Privacy & Security > Microphone."); return }
                 do {
-                    let use = WhisperModel.resolve(self.settings.sttModel)
-                    let wanted = WhisperModel.all.first { $0.id == self.settings.sttModel } ?? WhisperModel.recommended()
+                    let lang = self.settings.sttLanguage
+                    let use = WhisperModel.resolve(self.settings.sttModel, language: lang)
+                    let wanted = WhisperModel.all.first { $0.id == self.settings.sttModel } ?? WhisperModel.recommended(language: lang)
                     if !wanted.installed && self.downloads[wanted.id] == nil {
                         // Better model for this Mac not here yet: fetch it in the background and listen with what's on disk.
                         self.show(reply: "Getting the \(wanted.name) speech model (\(wanted.megabytes) MB). Using \(use.name) until it's ready.")
@@ -197,6 +207,7 @@ final class AppModel: ObservableObject {
                     }
                     if self.whisper == nil {
                         self.whisper = try Whisper(model: Whisper.modelURL(use.id))
+                        self.whisper?.language = lang
                         self.whisperID = use.id
                         self.log("voice: speech model loaded from \(Whisper.modelURL(use.id).path)")
                     }
@@ -205,6 +216,9 @@ final class AppModel: ObservableObject {
                     l.onPartial = { t in Task { @MainActor in self.hear(t, final: false) } }
                     l.onLevel = { v in Task { @MainActor in self.speakingLevel = v } }
                     l.onSpeaking = { s in Task { @MainActor in withAnimation(Motion.quick) { self.userSpeaking = s } } }
+                    // Other voices are dropped silently: only the log records it.
+                    l.onRejected = { s in Task { @MainActor in self.log(String(format: "voice id: rejected (score %.2f)", s)) } }
+                    l.setVerifier(self.verifier())
                     if let recording { try self.play(recording, into: l) } else { try l.start() }
                     self.listener = l
                     self.log("voice: listening with \(use.id)")
@@ -237,7 +251,7 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: w)
     }
 
-    func releaseVoice() { listener?.stop(); listener = nil; whisper = nil; whisperID = nil }
+    func releaseVoice() { listener?.stop(); listener = nil; whisper?.close(); whisper = nil; whisperID = nil }
 
     func toggleMute() { muted.toggle(); listener?.setMuted(muted) }
 
@@ -257,9 +271,72 @@ final class AppModel: ObservableObject {
 
     // MARK: Downloads (speech models and the voice), with progress for Settings
 
+    // MARK: Voice ID: act only on the enrolled voice
+
+    /// The check the listener runs on each finished turn, or nil when "Only my voice" is off or not set up.
+    func verifier() -> (@Sendable ([Float]) -> (ok: Bool, score: Float))? {
+        guard settings.voiceLock, let profile = voiceProfile, let id = loadVoiceID() else { return nil }
+        let threshold = settings.voiceLockThreshold
+        return { [weak self] audio in
+            let score = VoiceID.score(audio, profile: profile, id: id)
+            Task { @MainActor in self?.log(String(format: "voice id: score %.2f (needs %.2f)", score, threshold)) }
+            return (score >= threshold, score)
+        }
+    }
+
+    private func loadVoiceID() -> VoiceID? {
+        guard VoiceID.installed else { return nil }
+        if voiceID == nil {
+            do { voiceID = try VoiceID() } catch { log("voice id: \(error)"); downloadError = "Voice ID unavailable: \(error.localizedDescription)" }
+        }
+        return voiceID
+    }
+
+    func downloadVoiceID() {
+        guard downloads["voiceid"] == nil, !VoiceID.installed else { return }
+        fetch("voiceid", "the voice ID model") { progress in try await Download.fetch(VoiceID.modelURL, to: VoiceID.modelFile, progress: progress) }
+    }
+
+    struct VoiceIDError: LocalizedError { let errorDescription: String? }
+
+    /// One clip's fingerprint. Throws if it had too little speech.
+    func fingerprint(_ clip: [Float]) throws -> [Float] {
+        guard let id = loadVoiceID() else { throw VoiceIDError(errorDescription: "The voice ID model isn't downloaded yet.") }
+        let v = VoiceID.voiced(clip)
+        guard Double(v.count) / 16000 >= VoiceID.minSeconds, let e = id.embed(v) else {
+            throw VoiceIDError(errorDescription: settings.sttLanguage == "ko" ? "목소리가 잘 들리지 않았어요. 조금 더 크게 다시 읽어 주세요." : "I couldn't hear enough speech. Please read it again a little louder.")
+        }
+        return e
+    }
+
+    /// Saves your voice from the fingerprints of the clips you read.
+    func enroll(_ prints: [[Float]]) throws {
+        let p = VoiceProfile(samples: prints)
+        try p.save()
+        voiceProfile = p
+        log("voice id: enrolled \(prints.count) clips")
+        applySettings()
+    }
+
+    /// How much a recording sounds like the enrolled voice (for the Test button).
+    func voiceScore(_ clip: [Float]) -> Float? {
+        guard let p = voiceProfile, let id = loadVoiceID() else { return nil }
+        return VoiceID.score(clip, profile: p, id: id)
+    }
+
+    func deleteVoiceProfile() {
+        VoiceProfile.delete(); voiceProfile = nil
+        settings.voiceLock = false
+    }
+
     func download(_ m: WhisperModel) {
         guard downloads[m.id] == nil, !m.installed else { return }
         fetch(m.id, "the \(m.name) speech model") { progress in try await Download.fetch(m.url, to: m.file, progress: progress) }
+    }
+
+    func downloadKoreanVoice() {
+        guard downloads["supertonic"] == nil else { return }
+        fetch("supertonic", "the Korean voice") { progress in try await Supertonic.download(progress: progress) }
     }
 
     func downloadVoice() {
@@ -274,7 +351,7 @@ final class AppModel: ObservableObject {
             do {
                 try await job { p in Task { @MainActor in if self.downloads[key] != nil { self.downloads[key] = p } } }
                 log("download: \(key) done")
-                if key == "kokoro" { speaker.unload() }
+                if key == "kokoro" || key == "supertonic" { speaker.unload() }
             } catch {
                 log("download: \(key) failed: \(error.localizedDescription)")
                 downloadError = "Couldn't download \(what): \(error.localizedDescription)"

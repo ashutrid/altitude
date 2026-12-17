@@ -149,16 +149,27 @@ struct ModelsSettings: View {
 
 struct VoiceSettings: View {
     @EnvironmentObject var model: AppModel
-    private let recommended = WhisperModel.recommended()
+    private var recommended: WhisperModel { WhisperModel.recommended(language: model.settings.sttLanguage) }
 
     var body: some View {
         Form {
             Section {
+                Picker("Language", selection: $model.settings.sttLanguage) {
+                    ForEach(WhisperModel.languages, id: \.code) { l in Text(l.name).tag(l.code) }
+                }
+                .onChange(of: model.settings.sttLanguage) { _, _ in
+                    // A model picked by hand that can't hear the new language goes back to Recommended.
+                    if let m = WhisperModel.all.first(where: { $0.id == model.settings.sttModel }), !m.supports(model.settings.sttLanguage) { model.settings.sttModel = "" }
+                    if !recommended.installed && model.settings.sttModel.isEmpty { model.download(recommended) }
+                }
                 ForEach(WhisperModel.all) { m in SpeechModelRow(m: m, recommended: m == recommended) }
-                let use = WhisperModel.resolve(model.settings.sttModel)
+                let use = WhisperModel.resolve(model.settings.sttModel, language: model.settings.sttLanguage)
                 let chosen = WhisperModel.all.first { $0.id == model.settings.sttModel } ?? recommended
                 if use != chosen {
                     Text("Using \(use.name) until \(chosen.name) is downloaded.").font(.caption).foregroundStyle(.secondary)
+                }
+                if !chosen.supports(model.settings.sttLanguage) {
+                    Text("\(chosen.name) hears English only. Pick a multilingual model.").font(.caption).foregroundStyle(.orange)
                 }
             } header: {
                 Text("Speech recognition (Whisper, runs on this Mac)")
@@ -187,11 +198,138 @@ struct VoiceSettings: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            Section {
+                if let p = model.downloads["supertonic"] {
+                    ProgressView(value: p) { Text("Downloading the Korean voice… \(Int(p * 100))%").font(.caption) }
+                } else if Supertonic.installed {
+                    Picker("Korean voice", selection: Binding(get: { Supertonic.voice(model.settings.koreanVoice) }, set: { model.settings.koreanVoice = $0 })) {
+                        ForEach(Supertonic.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                    }
+                    Button("Preview") { model.speaker.say("안녕하세요, 알티튜드입니다. 사백 달러 이하 항공편을 세 개 찾았어요.") }
+                } else {
+                    Button("Download Korean voice (\(Supertonic.megabytes) MB)") { model.downloadKoreanVoice() }
+                }
+            } header: {
+                Text("Korean replies (Supertonic 3, runs on this Mac)")
+            } footer: {
+                Text("Replies with Korean text are read by Supertonic 3; other replies by the voice above. Speed uses the slider above.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            VoiceIDSection()
             if !model.downloadError.isEmpty {
                 Text(model.downloadError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// "Only my voice": download the model, enroll by reading a few sentences, then turns in other voices are ignored.
+struct VoiceIDSection: View {
+    @EnvironmentObject var model: AppModel
+    @State private var enrolling = false
+    @State private var testing = false
+    @State private var testResult = ""
+
+    var body: some View {
+        Section {
+            if let p = model.downloads["voiceid"] {
+                ProgressView(value: p) { Text("Downloading the voice ID model… \(Int(p * 100))%").font(.caption) }
+            } else if !VoiceID.installed {
+                Button("Download voice ID model (\(VoiceID.megabytes) MB)") { model.downloadVoiceID() }
+            } else {
+                Toggle("Only respond to my voice", isOn: $model.settings.voiceLock).disabled(model.voiceProfile == nil)
+                if let p = model.voiceProfile {
+                    LabeledContent("My voice", value: "Registered (\(p.samples.count) clips)")
+                    VStack(alignment: .leading) {
+                        Slider(value: $model.settings.voiceLockThreshold, in: 0.3...0.75) { Text("Strictness") }
+                        Text(String(format: "%.2f. Raise it if other voices get through; lower it if yours is ignored.", model.settings.voiceLockThreshold))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button(testing ? "Speak now…" : "Test (3 s)") { test() }.disabled(testing)
+                        Button("Register again") { enrolling = true }
+                        Button("Delete", role: .destructive) { model.deleteVoiceProfile(); testResult = "" }
+                    }
+                    if !testResult.isEmpty { Text(testResult).font(.caption).foregroundStyle(.secondary) }
+                } else {
+                    Button("Register my voice") { enrolling = true }
+                }
+            }
+        } header: {
+            Text("Only my voice (runs on this Mac)")
+        } footer: {
+            Text("Other people and the TV are ignored. Only a voice fingerprint is saved, never a recording. A filter, not a security lock: a recording of you can still get through.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .sheet(isPresented: $enrolling) { EnrollVoiceView(done: { enrolling = false }) }
+    }
+
+    private func test() {
+        testing = true; testResult = ""
+        let r = Recorder()
+        do {
+            try r.record(seconds: 3) { clip in
+                Task { @MainActor in
+                    testing = false
+                    guard let s = model.voiceScore(clip) else { testResult = "Couldn't test."; return }
+                    let ok = s >= model.settings.voiceLockThreshold
+                    testResult = String(format: "Score %.2f: %@", s, ok ? "accepted as you" : "would be ignored")
+                }
+            }
+        } catch { testing = false; testResult = error.localizedDescription }
+    }
+}
+
+/// Reads a few sentences aloud, 5 s each, to make the voice fingerprint.
+struct EnrollVoiceView: View {
+    @EnvironmentObject var model: AppModel
+    let done: () -> Void
+    @State private var clips: [[Float]] = []
+    @State private var recording = false
+    @State private var level: Float = 0
+    @State private var error = ""
+
+    private var lines: [String] {
+        model.settings.sttLanguage == "ko"
+            ? ["사파리를 열고 오늘 날씨를 검색해 줘.", "메모에서 첫 줄을 굵게 만들고 저장해 줘.", "메일함에서 어제 온 영수증을 찾아 줘.", "화면 밝기를 조금 낮추고 음악을 틀어 줘."]
+            : ["Open Safari and search for today's weather.", "In Notes, make the first line bold and save it.",
+               "Find yesterday's receipt in my inbox.", "Turn the screen brightness down a little and play some music."]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Register my voice").font(.headline)
+            Text("Read each sentence in your normal voice, at your usual distance from the Mac (\(min(clips.count + 1, lines.count)) of \(lines.count)).")
+                .font(.callout).foregroundStyle(.secondary)
+            if clips.count < lines.count {
+                Text("“\(lines[clips.count])”").font(.title3).padding(.vertical, 6)
+                ProgressView(value: Double(level)).opacity(recording ? 1 : 0.2)
+                Button(recording ? "Listening… (5 s)" : "Record") { record() }.disabled(recording).keyboardShortcut(.defaultAction)
+            } else {
+                Text("Done. Your voice is registered.").font(.title3)
+            }
+            if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack { Spacer(); Button(clips.count < lines.count ? "Cancel" : "Close") { done() } }
+        }
+        .padding(20).frame(width: 440)
+    }
+
+    private func record() {
+        recording = true; error = ""
+        let r = Recorder()
+        r.onLevel = { v in Task { @MainActor in level = v } }
+        do {
+            try r.record(seconds: 5) { clip in
+                Task { @MainActor in
+                    recording = false; level = 0
+                    do {
+                        clips.append(try model.fingerprint(clip))   // a clip with too little speech is read again
+                        if clips.count == lines.count { try model.enroll(clips) }
+                    } catch let e { error = e.localizedDescription }
+                }
+            }
+        } catch let e { recording = false; error = e.localizedDescription }
     }
 }
 

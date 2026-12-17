@@ -95,9 +95,13 @@ public struct Settings: Codable, Sendable {
     public var useMemory: Bool = true
     // Voice
     public var sttModel: String = ""      // "" = Recommended for this Mac (WhisperModel.recommended)
+    public var sttLanguage: String = "en" // Whisper language code ("ko", ...) or "auto"; see WhisperModel.languages
     public var speakReplies: Bool = true  // Kokoro reads replies aloud; downloaded on first use
     public var ttsVoice: Int32 = 3        // Heart; see Kokoro.englishVoices
     public var ttsSpeed: Float = 1.15
+    public var voiceLock: Bool = false          // only act on the enrolled voice (VoiceProfile)
+    public var voiceLockThreshold: Float = 0.6  // VoiceID score needed; lower accepts more
+    public var koreanVoice: Int32 = 0       // Supertonic voice for Korean replies; see Supertonic.voices
     public var drawings: DrawMode = .helpful
     // Agent / token budget
     public var maxSteps: Int = 200        // a usage check-in after this many steps; long tasks then continue on OK
@@ -140,9 +144,12 @@ extension Settings {
         keepFocus = v("keepFocus", keepFocus); autoListen = v("autoListen", autoListen); hotkey = v("hotkey", hotkey); if hotkey == Hotkey(modifiers: 0x1000) { hotkey = Hotkey() }   // ⌃Space was the default before 1.0
         memory = v("memory", memory)
         useMemory = v("useMemory", useMemory); sttModel = v("sttModel", sttModel)
+        sttLanguage = v("sttLanguage", sttLanguage)
         if sttModel == "ggml-base.en-q5_1.bin" { sttModel = "" }   // the pre-1.1 default: now the Mac's recommended model
         // `speakReplies` replaces `ttsEnabled` (off by default before 1.1), so spoken replies start on for everyone.
         speakReplies = v("speakReplies", speakReplies); ttsVoice = v("ttsVoice", ttsVoice); ttsSpeed = v("ttsSpeed", ttsSpeed)
+        koreanVoice = v("koreanVoice", koreanVoice)
+        voiceLock = v("voiceLock", voiceLock); voiceLockThreshold = v("voiceLockThreshold", voiceLockThreshold)
         drawings = v("drawings", drawings)
         maxSteps = v("maxSteps", maxSteps); if maxSteps == 40 { maxSteps = 200 }
         screenshotWidth = v("screenshotWidth", screenshotWidth)
