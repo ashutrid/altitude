@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if CommandLine.arguments.contains("--overlay") { OverlayController.shared.show(listen: CommandLine.arguments.contains("--listen")) }
             let args0 = CommandLine.arguments
             if args0.contains("--demo") { OverlayController.shared.show(); AppModel.shared.demo() }
-            // `--settings <tab>`: open Settings on that tab; `--download <model file | kokoro>`: same as its Download button.
+            // `--settings <tab>`: open Settings on that tab; `--download <model file | voice>`: same as its Download button.
             if let i = args0.firstIndex(of: "--settings"), i + 1 < args0.count {
                 UserDefaults.standard.set(args0[i + 1], forKey: "settingsTab")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -82,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             if let i = args0.firstIndex(of: "--download"), i + 1 < args0.count {
-                if args0[i + 1] == "kokoro" { AppModel.shared.downloadVoice() }
+                if args0[i + 1] == "voice" { AppModel.shared.downloadVoice() }
                 else if let m = WhisperModel.all.first(where: { $0.id == args0[i + 1] }) { AppModel.shared.download(m) }
             }
             // `--hear <audio file>`: speak to Altitude with a recording instead of the microphone.

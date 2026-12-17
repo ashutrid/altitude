@@ -66,18 +66,18 @@ public enum Bench {
         }
 
         // TTS
-        var spoken: [Float] = [], rate = 24000
+        var spoken: [Float] = [], rate = 44100
         let phrase = ProcessInfo.processInfo.environment["ALTITUDE_BENCH_PHRASE"] ?? "Opening Safari and searching for flights to Tokyo."
-        if let (k, load) = try? time({ try Kokoro() }) {
+        if let (k, load) = try? time({ try Supertonic() }) {
             row("tts_load_ms", ms(load))
-            let (s1, t1) = time { k.synthesize(phrase, voice: settings.ttsVoice, speed: settings.ttsSpeed) }
-            let (_, t2) = time { k.synthesize("Clicking the blue button.", voice: settings.ttsVoice, speed: settings.ttsSpeed) }
+            let (s1, t1) = time { k.synthesize(phrase, voice: settings.replyVoice, speed: settings.ttsSpeed, lang: "en") }
+            let (_, t2) = time { k.synthesize("Clicking the blue button.", voice: settings.replyVoice, speed: settings.ttsSpeed, lang: "en") }
             spoken = s1; rate = k.sampleRate
             row("tts_first_ms (10 words)", ms(t1))
             row("tts_status_ms (4 words)", ms(t2))
             row("tts_realtime_factor", String(format: "%.3f", t1 / (Double(s1.count) / Double(rate))))
             row("rss_after_tts_mb", Int(rssMB()))
-        } else { row("tts", "Kokoro model missing in \(Paths.models.path)/kokoro") }
+        } else { row("tts", "Supertonic model missing in \(Supertonic.defaultDir.path)") }
 
         // STT, fed with the TTS audio: a full local round trip.
         // Every speech model on this Mac (the picker's recommendation is based on these numbers).

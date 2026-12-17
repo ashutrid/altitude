@@ -187,6 +187,8 @@ public final class Listener: @unchecked Sendable {
     public var onText: (@Sendable (String) -> Void)?
     /// What you've said so far in the current turn, updated about once a second while you talk. Display only.
     public var onPartial: (@Sendable (String) -> Void)?
+    /// A draft whose voice passed the voice ID check (or every draft when no check is set): safe to act on.
+    public var onVerifiedPartial: (@Sendable (String) -> Void)?
     public var onLevel: (@Sendable (Float) -> Void)?
     public var onSpeaking: (@Sendable (Bool) -> Void)?
     /// A turn that isn't your voice (see VoiceID) is dropped before transcription; called with its score.
@@ -314,14 +316,16 @@ public final class Listener: @unchecked Sendable {
                 // Live transcript: re-read the turn so far off the capture queue; a stale result is dropped. It also
                 // tells the end-of-turn check whether your words so far trail off.
                 partialBusy = true; partialAt = segment.count
-                let audio = segment, id = utterance
+                let audio = segment, id = utterance, check = verify
                 partialQueue.async {
                     let text = self.whisper.transcribe(audio, draft: true)
+                    let mine = text.isEmpty || check == nil || check!(audio).ok
                     self.queue.async {
                         self.partialBusy = false
                         guard id == self.utterance, !text.isEmpty else { return }
                         self.lastDraft = text
                         self.onPartial?(text)
+                        if mine { self.onVerifiedPartial?(text) }
                     }
                 }
             }
@@ -332,102 +336,19 @@ public final class Listener: @unchecked Sendable {
     }
 }
 
-// MARK: - Text to speech (Kokoro via sherpa-onnx, in-process)
+// MARK: - Text to speech (Supertonic 3, see Supertonic.swift)
 
-public final class Kokoro: @unchecked Sendable {
-    private let tts: OpaquePointer
-    public let sampleRate: Int
-
-    public init(dir: URL = Kokoro.defaultDir,
-                threads: Int32 = Int32(ProcessInfo.processInfo.environment["ALTITUDE_TTS_THREADS"] ?? "") ?? 4,
-                provider: String = ProcessInfo.processInfo.environment["ALTITUDE_TTS_PROVIDER"] ?? "cpu") throws {
-        let path = { (p: String) -> UnsafeMutablePointer<CChar>? in
-            let url = dir.appendingPathComponent(p)
-            return FileManager.default.fileExists(atPath: url.path) ? strdup(url.path) : nil   // lexicon/dict are optional
-        }
-        let owned = [path("model.int8.onnx"), path("voices.bin"), path("tokens.txt"), path("espeak-ng-data"),
-                     path("dict"), path("lexicon-us-en.txt"), strdup(provider), strdup("en-us")]
-        defer { owned.forEach { free($0) } }
-        guard Kokoro.runtimeAvailable else { throw ProviderError(message: "speech runtime unavailable on this Mac") }
-        guard owned[0] != nil, owned[1] != nil, owned[2] != nil else { throw ProviderError(message: "Kokoro model missing in \(dir.path)") }
-        var cfg = SherpaOnnxOfflineTtsConfig()
-        cfg.model.kokoro.model = UnsafePointer(owned[0]); cfg.model.kokoro.voices = UnsafePointer(owned[1])
-        cfg.model.kokoro.tokens = UnsafePointer(owned[2]); cfg.model.kokoro.data_dir = UnsafePointer(owned[3])
-        cfg.model.kokoro.dict_dir = UnsafePointer(owned[4]); cfg.model.kokoro.lexicon = UnsafePointer(owned[5])
-        if owned[5] != nil { cfg.model.kokoro.lang = UnsafePointer(owned[7]) }
-        cfg.model.kokoro.length_scale = 1.0
-        cfg.model.num_threads = threads
-        cfg.model.provider = UnsafePointer(owned[6])
-        cfg.max_num_sentences = 1
-        guard let t = SherpaOnnxCreateOfflineTts(&cfg) else { throw ProviderError(message: "could not load Kokoro from \(dir.path)") }
-        tts = t
-        sampleRate = Int(SherpaOnnxOfflineTtsSampleRate(t))
-    }
-
-    public static var installed: Bool { FileManager.default.fileExists(atPath: defaultDir.appendingPathComponent("model.int8.onnx").path) }
-
-    /// Downloads and unpacks Kokoro (sherpa-onnx release, int8, 28 English voices) into `defaultDir`.
-    public static func download(from url: URL = URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2")!,
-                                progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws {
-        let parent = defaultDir.deletingLastPathComponent()
-        let tmp = parent.appendingPathComponent("kokoro.tar.bz2")
-        try await Download.fetch(url, to: tmp) { progress($0 * 0.95) }   // unpacking is the last 5 %
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let staging = parent.appendingPathComponent("kokoro-download")
-        try? FileManager.default.removeItem(at: staging)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-xjf", tmp.path, "-C", staging.path, "--strip-components", "1"]
-        try tar.run(); tar.waitUntilExit()
-        guard tar.terminationStatus == 0, FileManager.default.fileExists(atPath: staging.appendingPathComponent("model.int8.onnx").path) else {
-            try? FileManager.default.removeItem(at: staging); throw ProviderError(message: "could not unpack the voice")
-        }
-        try? FileManager.default.removeItem(at: defaultDir)
-        try FileManager.default.moveItem(at: staging, to: defaultDir)
-    }
-
-    /// English voices in the installed voice pack, by speaker id. v1.0 (current download) has 28; v1.1 (Altitude 1.0) has 3.
-    public static func englishVoices(dir: URL = defaultDir) -> [(id: Int32, name: String)] {
-        let size = (try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("voices.bin").path)[.size] as? Int) ?? 0
-        if size / (510 * 256 * 4) == 103 { return [(0, "Maple"), (1, "Sol"), (2, "Vale (British)")] }
-        let names = ["Alloy", "Aoede", "Bella", "Heart", "Jessica", "Kore", "Nicole", "Nova", "River", "Sarah", "Sky",
-                     "Adam", "Echo", "Eric", "Fenrir", "Liam", "Michael", "Onyx", "Puck", "Santa",
-                     "Alice (British)", "Emma (British)", "Isabella (British)", "Lily (British)",
-                     "Daniel (British)", "Fable (British)", "George (British)", "Lewis (British)"]
-        return names.enumerated().map { (Int32($0.offset), $0.element) }
-    }
-
-    /// The chosen voice if the installed pack has it as an English voice, else the pack's first one.
-    public static func voice(_ wanted: Int32) -> Int32 {
-        let list = englishVoices()
-        return list.contains { $0.id == wanted } ? wanted : list.first?.id ?? 0
-    }
-
-    public static var defaultDir: URL {
-        if let d = ProcessInfo.processInfo.environment["ALTITUDE_TTS_DIR"] { return URL(fileURLWithPath: d) }
-        return Paths.models.appendingPathComponent("kokoro")
-    }
-    deinit { SherpaOnnxDestroyOfflineTts(tts) }
-
+public enum Sherpa {
     /// The sherpa/onnxruntime dylibs are weak-linked; this is false if dyld couldn't load them.
     public static let runtimeAvailable = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SherpaOnnxCreateOfflineTts") != nil
-
-    public func synthesize(_ text: String, voice: Int32 = 0, speed: Float = 1.1) -> [Float] {
-        guard let audio = SherpaOnnxOfflineTtsGenerate(tts, text, voice, speed) else { return [] }
-        defer { SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio) }
-        return Array(UnsafeBufferPointer(start: audio.pointee.samples, count: Int(audio.pointee.n)))
-    }
 }
 
 /// Speaks status updates without ever blocking the caller. While one line is being synthesized, newer lines
 /// replace older queued ones, so speech never lags far behind what the agent is doing.
 public final class Speaker: @unchecked Sendable {
-    public var voice: Int32 = 0
+    public var voice: Int32 = 0           // Supertonic voice; see Supertonic.voices
     public var speed: Float = 1.15
     public var enabled = true
-    /// Supertonic voice for lines with Hangul (Kokoro has no Korean).
-    public var koreanVoice: Int32 = 0
     public var onLatency: (@Sendable (Double) -> Void)?
     public var onError: (@Sendable (String) -> Void)?
     private var loadError: String?
@@ -436,7 +357,6 @@ public final class Speaker: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: (String, Date)?
     private var busy = false
-    private var kokoro: Kokoro?
     private var supertonic: Supertonic?
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -449,7 +369,7 @@ public final class Speaker: @unchecked Sendable {
     public func say(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard enabled, !t.isEmpty else { return }
-        guard Self.isKorean(t) ? Supertonic.installed : Kokoro.installed else { return }   // not downloaded yet: replies are only shown
+        guard Supertonic.installed else { return }   // not downloaded yet: replies are only shown
         let start: Bool = lock.withLock { pending = (t, Date()); epoch += 1; if busy { return false }; busy = true; return true }
         if start { queue.async { self.drain() } }
     }
@@ -459,41 +379,29 @@ public final class Speaker: @unchecked Sendable {
         player.stop()
     }
 
-    /// Hangul anywhere in the line: Kokoro would read it with English rules, so Supertonic reads it instead.
+    /// Hangul anywhere in the line: read with Korean rules, else English.
     public static func isKorean(_ s: String) -> Bool {
         s.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) || (0x1100...0x11FF).contains($0.value) || (0x3130...0x318F).contains($0.value) }
     }
 
-    /// Releases the TTS models (~150 MB each).
-    public func unload() { queue.async { self.kokoro = nil; self.supertonic = nil } }
+    /// Releases the TTS model (~150 MB).
+    public func unload() { queue.async { self.supertonic = nil } }
 
     public func warm() { queue.async { _ = self.loadIfNeeded() } }
 
-    private func loadIfNeeded() -> Kokoro? {
-        if kokoro == nil {
-            do { kokoro = try Kokoro() } catch { loadError = "\(error)" }
-        }
-        return kokoro
-    }
-
-    private func loadKorean() -> Supertonic? {
+    private func loadIfNeeded() -> Supertonic? {
         if supertonic == nil {
             do { supertonic = try Supertonic() } catch { loadError = "\(error)" }
         }
         return supertonic
     }
 
-    /// The engine for one line: (synthesize a sentence, its sample rate).
+    /// The synthesizer for one line: (synthesize a sentence, its sample rate).
     private func synthesizer(for text: String) -> (synth: (String) -> [Float], rate: Int)? {
-        if Self.isKorean(text) {
-            guard let s = loadKorean() else { return nil }
-            // Supertonic's natural pace is a little quicker than Kokoro's at the same setting.
-            let v = Supertonic.voice(koreanVoice), sp = speed * 0.9
-            return ({ s.synthesize($0, voice: v, speed: sp) }, s.sampleRate)
-        }
-        guard let k = loadIfNeeded() else { return nil }
-        let v = Kokoro.voice(voice), sp = speed
-        return ({ k.synthesize($0, voice: v, speed: sp) }, k.sampleRate)
+        guard let s = loadIfNeeded() else { return nil }
+        // 0.9: the speed slider was tuned for the old English voice; Supertonic is a little quicker at the same value.
+        let v = Supertonic.voice(voice), sp = speed * 0.9, lang = Self.isKorean(text) ? "ko" : "en"
+        return ({ s.synthesize($0, voice: v, speed: sp, lang: lang) }, s.sampleRate)
     }
 
     private func drain() {
@@ -525,7 +433,7 @@ public final class Speaker: @unchecked Sendable {
 
     private func play(_ samples: [Float], rate: Int, replace: Bool) {
         guard !samples.isEmpty else { return }
-        // Kokoro is 24 kHz and Supertonic 44.1 kHz: reconnect the player when the rate changes.
+        // Reconnect the player if the model's sample rate ever changes (Supertonic: 44.1 kHz).
         if format?.sampleRate != Double(rate) {
             if format == nil { engine.attach(player) } else { player.stop(); engine.stop() }
             format = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1)
@@ -538,5 +446,37 @@ public final class Speaker: @unchecked Sendable {
         if replace { player.stop() }  // a new line cuts off the old one; its later sentences queue up behind it
         player.scheduleBuffer(buf)
         player.play()
+    }
+}
+
+// MARK: - Spoken answers to a confirmation
+
+/// A short spoken "yes" or "no" while Altitude waits for your OK ("네", "보내 줘", "아니요", "okay", "cancel").
+/// Anything longer or mixed is an instruction, not an answer, and returns nil.
+public enum ConfirmAnswer {
+    static let yes: Set<String> = ["네", "예", "응", "어", "넵", "네네", "예예", "그래", "그래요", "좋아", "좋아요", "오케이", "확인",
+                                   "보내", "보내줘", "보내요", "보내주세요", "진행", "진행해", "진행해줘", "진행해주세요", "계속", "계속해",
+                                   "해", "해줘", "해요", "해주세요", "줘", "주세요", "맞아", "맞아요", "돼", "돼요", "괜찮아", "괜찮아요",
+                                   "yes", "yeah", "yep", "yup", "ok", "okay", "sure", "go", "ahead", "send", "it", "do", "please", "continue", "confirm"]
+    static let no: Set<String> = ["아니", "아니요", "아뇨", "아니야", "아니에요", "노", "취소", "취소해", "취소해줘", "취소해주세요", "멈춰", "그만",
+                                  "하지", "하지마", "마", "말아", "말아요", "보내지", "보내지마", "잠깐", "잠깐만", "안", "돼", "돼요",
+                                  "no", "nope", "cancel", "stop", "don't", "dont", "wait", "not", "it", "do", "please"]
+    /// Words that can only mean one side; filler words ("it", "please", "돼") count for whichever side they're with.
+    static let strongYes: Set<String> = yes.subtracting(no)
+    static let strongNo: Set<String> = no.subtracting(yes)
+
+    public static func parse(_ text: String) -> Bool? {
+        let words = text.lowercased()
+            .components(separatedBy: CharacterSet.letters.inverted.subtracting(CharacterSet(charactersIn: "'")))
+            .filter { !$0.isEmpty }
+        guard !words.isEmpty, words.count <= 4 else { return nil }
+        let joined = words.joined()   // "보내 줘" and "보내줘" alike
+        if words.allSatisfy({ yes.contains($0) }) || yes.contains(joined) {
+            if words.contains(where: { strongYes.contains($0) }) || strongYes.contains(joined) { return true }
+        }
+        if words.allSatisfy({ no.contains($0) }) || no.contains(joined) {
+            if words.contains(where: { strongNo.contains($0) }) || strongNo.contains(joined) { return false }
+        }
+        return nil
     }
 }

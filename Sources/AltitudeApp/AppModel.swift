@@ -3,7 +3,7 @@ import AppKit
 import AltitudeCore
 import SwiftUI
 
-/// App-wide state. Everything heavy (Whisper, Kokoro) loads on demand and unloads after idle time,
+/// App-wide state. Everything heavy (Whisper, Supertonic) loads on demand and unloads after idle time,
 /// so a closed overlay costs no CPU and little RAM (battery- and 8 GB-friendly).
 @MainActor
 final class AppModel: ObservableObject {
@@ -29,7 +29,7 @@ final class AppModel: ObservableObject {
     @Published var overlayVisible = false
     @Published var title: String?            // the current task's short name, shown in the pill while it runs
     @Published var heard = ""                // live transcript of what you're saying
-    @Published var downloads: [String: Double] = [:]   // file or "kokoro" -> progress 0...1
+    @Published var downloads: [String: Double] = [:]   // file or "voice" -> progress 0...1
     @Published var downloadError = ""
     @Published var voiceProfile = VoiceProfile.load()
     private var voiceID: VoiceID?
@@ -54,8 +54,7 @@ final class AppModel: ObservableObject {
     }
 
     func applySettings() {
-        speaker.voice = settings.ttsVoice; speaker.speed = settings.ttsSpeed; speaker.enabled = settings.speakReplies
-        speaker.koreanVoice = settings.koreanVoice
+        speaker.voice = settings.replyVoice; speaker.speed = settings.ttsSpeed; speaker.enabled = settings.speakReplies
         listener?.setVerifier(verifier())
         // A different speech model was picked (or finished downloading): load it next time, or now if listening.
         whisper?.language = settings.sttLanguage
@@ -155,13 +154,10 @@ final class AppModel: ObservableObject {
         guard !t.isEmpty else { return }
         if confirmQuestion != nil { confirmQuestion = nil }
         unloadTTS?.cancel()
-        if settings.speakReplies && !Kokoro.installed && downloads["kokoro"] == nil {
-            show(reply: "Getting the voice for spoken replies (130 MB). Replies are shown on screen until it's ready.")
+        if settings.speakReplies && !Supertonic.installed && downloads["voice"] == nil {
+            show(reply: settings.sttLanguage == "ko" ? "답변 음성을 받는 중이에요 (\(Supertonic.megabytes) MB). 받는 동안에는 화면에만 보여 드려요."
+                 : "Getting the voice for spoken replies (\(Supertonic.megabytes) MB). Replies are shown on screen until it's ready.")
             downloadVoice()
-        }
-        if settings.speakReplies && settings.sttLanguage == "ko" && !Supertonic.installed && downloads["supertonic"] == nil {
-            show(reply: "한국어 답변 음성을 받는 중이에요 (\(Supertonic.megabytes) MB). 받는 동안에는 화면에만 보여 드려요.")
-            downloadKoreanVoice()
         }
         agent.send(t)
     }
@@ -172,7 +168,16 @@ final class AppModel: ObservableObject {
         withAnimation(Motion.quick) { status = "Stopped"; working = false }
     }
 
+    /// A spoken yes/no to the open confirmation. False if nothing is waiting or the words aren't a plain answer.
+    func answerConfirm(_ text: String) -> Bool {
+        guard confirmQuestion != nil, let ok = ConfirmAnswer.parse(text) else { return false }
+        log("confirm: heard \"\(text)\" -> \(ok)")
+        confirm(ok)
+        return true
+    }
+
     func confirm(_ ok: Bool) {
+        speaker.stop()   // stop reading the question out
         withAnimation(Motion.quick) { confirmQuestion = nil; if working { status = "Working" } }
         agent.resolveConfirm(ok)
     }
@@ -212,8 +217,14 @@ final class AppModel: ObservableObject {
                         self.log("voice: speech model loaded from \(Whisper.modelURL(use.id).path)")
                     }
                     let l = self.listener ?? Listener(whisper: self.whisper!)
-                    l.onText = { t in Task { @MainActor in self.hear(t, final: true); self.send(t) } }
+                    l.onText = { t in Task { @MainActor in
+                        self.hear(t, final: true)
+                        if !self.answerConfirm(t) { self.send(t) }
+                    } }
+                    // While Altitude waits for your OK, a short "네" or "아니요" answers it from the live transcript,
+                    // without waiting for the pause that ends a turn or for the question to finish being read.
                     l.onPartial = { t in Task { @MainActor in self.hear(t, final: false) } }
+                    l.onVerifiedPartial = { [weak l] t in Task { @MainActor in if self.answerConfirm(t) { l?.discard() } } }
                     l.onLevel = { v in Task { @MainActor in self.speakingLevel = v } }
                     l.onSpeaking = { s in Task { @MainActor in withAnimation(Motion.quick) { self.userSpeaking = s } } }
                     // Other voices are dropped silently: only the log records it.
@@ -334,14 +345,9 @@ final class AppModel: ObservableObject {
         fetch(m.id, "the \(m.name) speech model") { progress in try await Download.fetch(m.url, to: m.file, progress: progress) }
     }
 
-    func downloadKoreanVoice() {
-        guard downloads["supertonic"] == nil else { return }
-        fetch("supertonic", "the Korean voice") { progress in try await Supertonic.download(progress: progress) }
-    }
-
     func downloadVoice() {
-        guard downloads["kokoro"] == nil else { return }
-        fetch("kokoro", "the voice") { progress in try await Kokoro.download(progress: progress) }
+        guard downloads["voice"] == nil else { return }
+        fetch("voice", "the voice") { progress in try await Supertonic.download(progress: progress) }
     }
 
     private func fetch(_ key: String, _ what: String, _ job: @escaping (@escaping @Sendable (Double) -> Void) async throws -> Void) {
@@ -351,7 +357,7 @@ final class AppModel: ObservableObject {
             do {
                 try await job { p in Task { @MainActor in if self.downloads[key] != nil { self.downloads[key] = p } } }
                 log("download: \(key) done")
-                if key == "kokoro" || key == "supertonic" { speaker.unload() }
+                if key == "voice" { speaker.unload() }
             } catch {
                 log("download: \(key) failed: \(error.localizedDescription)")
                 downloadError = "Couldn't download \(what): \(error.localizedDescription)"

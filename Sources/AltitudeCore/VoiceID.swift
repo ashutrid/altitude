@@ -20,7 +20,7 @@ public final class VoiceID: @unchecked Sendable {
     public static let minSeconds = 1.5
 
     public init(model: URL = VoiceID.modelFile) throws {
-        guard Kokoro.runtimeAvailable else { throw ProviderError(message: "speech runtime unavailable on this Mac") }
+        guard Sherpa.runtimeAvailable else { throw ProviderError(message: "speech runtime unavailable on this Mac") }
         guard FileManager.default.fileExists(atPath: model.path) else { throw ProviderError(message: "voice ID model missing in \(model.path)") }
         let path = strdup(model.path), provider = strdup("cpu")
         defer { free(path); free(provider) }

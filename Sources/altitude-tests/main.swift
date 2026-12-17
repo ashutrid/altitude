@@ -10,14 +10,14 @@ if CommandLine.arguments.dropFirst().first == "bench" {
     exit(0)
 }
 
-// `altitude-tests say <out.wav> <voice> <text>`: Kokoro to a WAV file (demo-video voice-overs); Korean text uses Supertonic.
+// `altitude-tests say <out.wav> <voice> <text>`: Supertonic to a WAV file (demo-video voice-overs), Korean or English.
 if CommandLine.arguments.dropFirst().first == "say", CommandLine.arguments.count >= 5 {
     let a = CommandLine.arguments
     let text = a[4...].joined(separator: " ")
     let t0 = Date()
     let (samples, rate): ([Float], Int)
-    if Speaker.isKorean(text) { let s = try Supertonic(); (samples, rate) = (s.synthesize(text, voice: Int32(a[3]) ?? 0), s.sampleRate) }
-    else { let k = try Kokoro(); (samples, rate) = (k.synthesize(text, voice: Int32(a[3]) ?? 0, speed: 1.0), k.sampleRate) }
+    let s = try Supertonic()
+    (samples, rate) = (s.synthesize(text, voice: Int32(a[3]) ?? 0, lang: Speaker.isKorean(text) ? "ko" : "en"), s.sampleRate)
     print(String(format: "%.2f s audio in %.2f s (load + synthesis)", Double(samples.count) / Double(rate), Date().timeIntervalSince(t0)))
     try writeWAV(samples, rate: rate, to: a[2])
     exit(samples.isEmpty ? 1 : 0)
@@ -75,7 +75,9 @@ func readWAV(_ path: String) throws -> [Float] {
 }
 func hear() throws {
     let a = CommandLine.arguments
-    let l = Listener(whisper: try Whisper(model: Whisper.modelURL(a[2])))
+    let w = try Whisper(model: Whisper.modelURL(a[2]))
+    if let lang = ProcessInfo.processInfo.environment["ALTITUDE_STT_LANG"] { w.language = lang }   // e.g. ko
+    let l = Listener(whisper: w)
     var audio: [Float] = []
     for item in a[3...] {
         if item.hasPrefix("pause:") { audio += [Float](repeating: 0, count: Int((Double(item.dropFirst(6)) ?? 1) * 16000)) }
@@ -87,7 +89,7 @@ func hear() throws {
     final class Fed: @unchecked Sendable { var samples = 0 }
     let fed = Fed()
     let stamp = { String(format: "%5.1fs (audio %4.1fs) ", Date().timeIntervalSince(t0), Double(fed.samples) / 16000) }
-    l.onPartial = { print(stamp() + "draft: " + $0) }
+    l.onPartial = { print(stamp() + "draft: " + $0 + (ConfirmAnswer.parse($0).map { " -> confirm answer \($0)" } ?? "")) }
     l.onText = { print(stamp() + "TURN: " + $0) }
     for start in stride(from: 0, to: audio.count, by: 1600) {
         l.feed(Array(audio[start..<min(start + 1600, audio.count)]))
@@ -227,8 +229,14 @@ do {
     let s = try JSONDecoder().decode(Settings.self, from: Data("{}".utf8))
     check(!s.voiceLock && s.voiceLockThreshold == 0.6, "voice lock is off by default")
 } catch { check(false, "voiceLock decode threw \(error)") }
+for (t, want) in [("네", true), ("네.", true), ("예, 보내 줘", true), ("응", true), ("Okay.", true), ("yes, send it", true), ("확인", true),
+                  ("아니요", false), ("취소해 줘", false), ("No.", false), ("보내지 마", false), ("잠깐만", false), ("don't", false)] as [(String, Bool)] {
+    check(ConfirmAnswer.parse(t) == want, "\"\(t)\" answers \(want)")
+}
+for t in ["네 근데 제목은 내일 회의로 바꿔 줘", "메일 보내 줘", "it", "please", "", "Open Safari and search"] {
+    check(ConfirmAnswer.parse(t) == nil, "\"\(t)\" is not a plain answer")
+}
 check(Supertonic.voice(99) == 0 && Supertonic.voice(3) == 3 && Supertonic.voices.count == 10, "unknown Korean voice falls back to the first")
-check(Kokoro.voice(999) == Kokoro.englishVoices().first?.id ?? 0, "unknown voice falls back to the first English voice")
 
 // Word accuracy metric used by the STT benchmark.
 check(Bench.wordAccuracy("open safari now", "Open Safari, now.") == 1, "word accuracy exact")

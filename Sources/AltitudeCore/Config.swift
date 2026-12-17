@@ -96,12 +96,11 @@ public struct Settings: Codable, Sendable {
     // Voice
     public var sttModel: String = ""      // "" = Recommended for this Mac (WhisperModel.recommended)
     public var sttLanguage: String = "en" // Whisper language code ("ko", ...) or "auto"; see WhisperModel.languages
-    public var speakReplies: Bool = true  // Kokoro reads replies aloud; downloaded on first use
-    public var ttsVoice: Int32 = 3        // Heart; see Kokoro.englishVoices
+    public var speakReplies: Bool = true  // Supertonic reads replies aloud; downloaded on first use
+    public var replyVoice: Int32 = 0      // see Supertonic.voices
     public var ttsSpeed: Float = 1.15
     public var voiceLock: Bool = false          // only act on the enrolled voice (VoiceProfile)
     public var voiceLockThreshold: Float = 0.6  // VoiceID score needed; lower accepts more
-    public var koreanVoice: Int32 = 0       // Supertonic voice for Korean replies; see Supertonic.voices
     public var drawings: DrawMode = .helpful
     // Agent / token budget
     public var maxSteps: Int = 200        // a usage check-in after this many steps; long tasks then continue on OK
@@ -147,8 +146,8 @@ extension Settings {
         sttLanguage = v("sttLanguage", sttLanguage)
         if sttModel == "ggml-base.en-q5_1.bin" { sttModel = "" }   // the pre-1.1 default: now the Mac's recommended model
         // `speakReplies` replaces `ttsEnabled` (off by default before 1.1), so spoken replies start on for everyone.
-        speakReplies = v("speakReplies", speakReplies); ttsVoice = v("ttsVoice", ttsVoice); ttsSpeed = v("ttsSpeed", ttsSpeed)
-        koreanVoice = v("koreanVoice", koreanVoice)
+        speakReplies = v("speakReplies", speakReplies); ttsSpeed = v("ttsSpeed", ttsSpeed)
+        replyVoice = v("replyVoice", v("koreanVoice", replyVoice))   // "ttsVoice" was the removed English voice
         voiceLock = v("voiceLock", voiceLock); voiceLockThreshold = v("voiceLockThreshold", voiceLockThreshold)
         drawings = v("drawings", drawings)
         maxSteps = v("maxSteps", maxSteps); if maxSteps == 40 { maxSteps = 200 }

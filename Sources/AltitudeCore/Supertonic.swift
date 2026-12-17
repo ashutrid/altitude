@@ -1,9 +1,9 @@
 import CSherpa
 import Foundation
 
-// MARK: - Korean text to speech (Supertonic 3 via sherpa-onnx, in-process)
+// MARK: - Text to speech (Supertonic 3 via sherpa-onnx, in-process)
 
-/// Reads Korean replies: Kokoro has no Korean voice and reads Hangul with English rules.
+/// Reads replies aloud in Korean or English (31 languages in all).
 /// Supertonic 3 (Supertone, OpenRAIL) is int8, 10 voices, about 3x faster than real time on the CPU.
 public final class Supertonic: @unchecked Sendable {
     private let tts: OpaquePointer
@@ -18,11 +18,11 @@ public final class Supertonic: @unchecked Sendable {
 
     public init(dir: URL = Supertonic.defaultDir,
                 threads: Int32 = Int32(ProcessInfo.processInfo.environment["ALTITUDE_TTS_THREADS"] ?? "") ?? 4) throws {
-        guard Kokoro.runtimeAvailable else { throw ProviderError(message: "speech runtime unavailable on this Mac") }
+        guard Sherpa.runtimeAvailable else { throw ProviderError(message: "speech runtime unavailable on this Mac") }
         let files = ["duration_predictor.int8.onnx", "text_encoder.int8.onnx", "vector_estimator.int8.onnx", "vocoder.int8.onnx",
                      "tts.json", "unicode_indexer.bin", "voice.bin"]
         guard files.allSatisfy({ FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }) else {
-            throw ProviderError(message: "Korean voice missing in \(dir.path)")
+            throw ProviderError(message: "voice missing in \(dir.path)")
         }
         let owned = files.map { strdup(dir.appendingPathComponent($0).path) } + [strdup("cpu")]
         defer { owned.forEach { free($0) } }
@@ -34,7 +34,7 @@ public final class Supertonic: @unchecked Sendable {
         cfg.model.num_threads = threads
         cfg.model.provider = UnsafePointer(owned[7])
         cfg.max_num_sentences = 1
-        guard let t = SherpaOnnxCreateOfflineTts(&cfg) else { throw ProviderError(message: "could not load the Korean voice from \(dir.path)") }
+        guard let t = SherpaOnnxCreateOfflineTts(&cfg) else { throw ProviderError(message: "could not load the voice from \(dir.path)") }
         tts = t
         sampleRate = Int(SherpaOnnxOfflineTtsSampleRate(t))
     }
@@ -75,7 +75,7 @@ public final class Supertonic: @unchecked Sendable {
         tar.arguments = ["-xjf", tmp.path, "-C", staging.path, "--strip-components", "1"]
         try tar.run(); tar.waitUntilExit()
         guard tar.terminationStatus == 0, FileManager.default.fileExists(atPath: staging.appendingPathComponent("vocoder.int8.onnx").path) else {
-            try? FileManager.default.removeItem(at: staging); throw ProviderError(message: "could not unpack the Korean voice")
+            try? FileManager.default.removeItem(at: staging); throw ProviderError(message: "could not unpack the voice")
         }
         try? FileManager.default.removeItem(at: defaultDir)
         try FileManager.default.moveItem(at: staging, to: defaultDir)

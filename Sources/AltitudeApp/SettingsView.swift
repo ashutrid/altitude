@@ -177,42 +177,27 @@ struct VoiceSettings: View {
                 Text("Recommended for this Mac (\(WhisperModel.chip), \(WhisperModel.ramGB) GB). What you say appears under Altitude as you talk.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Spoken replies (Kokoro, runs on this Mac)") {
-                Toggle("Speak replies aloud", isOn: $model.settings.speakReplies)
-                    .onChange(of: model.settings.speakReplies) { _, on in if on && !Kokoro.installed { model.downloadVoice() } }
-                if let p = model.downloads["kokoro"] {
-                    ProgressView(value: p) { Text("Downloading the voice… \(Int(p * 100))%").font(.caption) }
-                } else if Kokoro.installed {
-                    let voices = Kokoro.englishVoices()
-                    Picker("Voice", selection: Binding(get: { Kokoro.voice(model.settings.ttsVoice) }, set: { model.settings.ttsVoice = $0 })) {
-                        ForEach(voices, id: \.id) { v in Text(v.name).tag(v.id) }
-                    }
-                    if voices.count < 10 {
-                        Button("Get all 28 voices (130 MB)") { model.downloadVoice() }
-                    }
-                    Slider(value: $model.settings.ttsSpeed, in: 0.8...1.6) { Text("Speed") }
-                    Button("Preview") { model.speaker.say("Hi, I'm Altitude. I found three flights under four hundred dollars.") }
-                } else {
-                    Button("Download voice (130 MB)") { model.downloadVoice() }
-                    Text("Replies are shown on screen until the voice is downloaded. Nothing you hear is sent anywhere.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
             Section {
-                if let p = model.downloads["supertonic"] {
-                    ProgressView(value: p) { Text("Downloading the Korean voice… \(Int(p * 100))%").font(.caption) }
+                Toggle("Speak replies aloud", isOn: $model.settings.speakReplies)
+                    .onChange(of: model.settings.speakReplies) { _, on in if on && !Supertonic.installed { model.downloadVoice() } }
+                if let p = model.downloads["voice"] {
+                    ProgressView(value: p) { Text("Downloading the voice… \(Int(p * 100))%").font(.caption) }
                 } else if Supertonic.installed {
-                    Picker("Korean voice", selection: Binding(get: { Supertonic.voice(model.settings.koreanVoice) }, set: { model.settings.koreanVoice = $0 })) {
+                    Picker("Voice", selection: Binding(get: { Supertonic.voice(model.settings.replyVoice) }, set: { model.settings.replyVoice = $0 })) {
                         ForEach(Supertonic.voices, id: \.id) { v in Text(v.name).tag(v.id) }
                     }
-                    Button("Preview") { model.speaker.say("안녕하세요, 알티튜드입니다. 사백 달러 이하 항공편을 세 개 찾았어요.") }
+                    Slider(value: $model.settings.ttsSpeed, in: 0.8...1.6) { Text("Speed") }
+                    Button("Preview") {
+                        model.speaker.say(model.settings.sttLanguage == "ko" ? "안녕하세요, 알티튜드입니다. 사백 달러 이하 항공편을 세 개 찾았어요."
+                                          : "Hi, I'm Altitude. I found three flights under four hundred dollars.")
+                    }
                 } else {
-                    Button("Download Korean voice (\(Supertonic.megabytes) MB)") { model.downloadKoreanVoice() }
+                    Button("Download voice (\(Supertonic.megabytes) MB)") { model.downloadVoice() }
                 }
             } header: {
-                Text("Korean replies (Supertonic 3, runs on this Mac)")
+                Text("Spoken replies (Supertonic 3, runs on this Mac)")
             } footer: {
-                Text("Replies with Korean text are read by Supertonic 3; other replies by the voice above. Speed uses the slider above.")
+                Text("Korean and English replies. Replies are shown on screen until the voice is downloaded. Nothing you hear is sent anywhere.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             VoiceIDSection()
