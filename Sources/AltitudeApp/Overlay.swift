@@ -25,7 +25,10 @@ final class OverlayController: NSObject, NSWindowDelegate {
 
     func setUp() {
         let host = NSHostingController(rootView: OverlayView(controller: self).environmentObject(model))
-        host.sizingOptions = [.preferredContentSize]
+        // Not .preferredContentSize: SwiftUI then animates the window's frame from inside its own layout
+        // pass, and on macOS 27 that re-entered layout until the main thread's stack overflowed whenever
+        // the content changed with an animation (a reply arriving). OverlayView reports its size instead.
+        host.sizingOptions = []
         let p = OverlayPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 120),
                              styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: false)
         p.contentViewController = host
@@ -106,6 +109,17 @@ final class OverlayController: NSObject, NSWindowDelegate {
     private var repositioning = false
     private var repositionQueued = false
 
+    /// OverlayView's fitted size; the panel follows it on the next run-loop turn, without animation.
+    func contentSizeChanged(_ s: CGSize) {
+        let size = CGSize(width: s.width.rounded(.up), height: s.height.rounded(.up))
+        guard size.width > 0, size.height > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let panel = self.panel, panel.contentLayoutRect.size != size else { return }
+            panel.setContentSize(size)
+            self.reposition(animated: false)
+        }
+    }
+
     /// The panel resizes itself to its content (preferredContentSize) from inside a layout pass.
     /// Move it on the next turn of the run loop, once, instead of re-entering that layout.
     func windowDidResize(_ notification: Notification) {
@@ -175,6 +189,7 @@ struct OverlayView: View {
         }
         .padding(.horizontal, 24).padding(.top, 2).padding(.bottom, 24)
         .fixedSize()
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { controller.contentSizeChanged($0) }
         .animation(Motion.menu, value: model.replies)
         .animation(Motion.menu, value: model.confirmQuestion)
         .animation(Motion.menu, value: model.heard.isEmpty)
