@@ -95,10 +95,28 @@ final class OverlayController: NSObject, NSWindowDelegate {
         // With the menu bar hidden (full screen) visibleFrame reaches the top edge; the safe area keeps us below the notch.
         let top = min(vf.maxY, screen.frame.maxY - screen.safeAreaInsets.top)
         let frame = NSRect(x: x.rounded(), y: (top - size.height - 4).rounded(), width: size.width, height: size.height)
-        panel.setFrame(frame, display: true, animate: animated)
+        guard panel.frame != frame else { return }
+        repositioning = true
+        defer { repositioning = false }
+        // No forced display: this can run while the hosting view is laying out, and an immediate
+        // redraw there re-entered layout until the stack overflowed (macOS 27, streaming replies).
+        panel.setFrame(frame, display: false, animate: animated)
     }
 
-    func windowDidResize(_ notification: Notification) { reposition(animated: false) }
+    private var repositioning = false
+    private var repositionQueued = false
+
+    /// The panel resizes itself to its content (preferredContentSize) from inside a layout pass.
+    /// Move it on the next turn of the run loop, once, instead of re-entering that layout.
+    func windowDidResize(_ notification: Notification) {
+        guard !repositioning, !repositionQueued else { return }
+        repositionQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.repositionQueued = false
+            self.reposition(animated: false)
+        }
+    }
 
     /// Drag the orb; on release it snaps to the nearest top anchor (left / center / right).
     func drag(to mouse: NSPoint, began: inout NSPoint?) {
